@@ -68,7 +68,7 @@ def _serialize_record(r: Any) -> dict:
     },
     summary="Get persistent research memory statistics",
 )
-async def get_knowledge_stats(
+def get_knowledge_stats(
     current_user: dict = Depends(get_current_user),
     service: ResearchMemoryService = Depends(get_memory_service),
 ) -> dict:
@@ -100,7 +100,7 @@ async def get_knowledge_stats(
     },
     summary="Semantically search research memory",
 )
-async def search_memory(
+def search_memory(
     q: Optional[str] = Query(None, description="Search query"),
     query: Optional[str] = Query(None, description="Search query alias"),
     k: int = Query(10, ge=1, le=50, description="Max results"),
@@ -168,7 +168,7 @@ async def search_memory(
     },
     summary="List research memory records",
 )
-async def list_memory(
+def list_memory(
     source_type: Optional[str] = Query(None, description="Filter by source type: all, document, research"),
     project_id: Optional[str] = Query(None, description="Filter by project"),
     session_id: Optional[str] = Query(None, description="Filter by session"),
@@ -216,7 +216,7 @@ async def list_memory(
     },
     summary="Create a research memory record",
 )
-async def create_memory(
+def create_memory(
     content: str,
     content_type: str = "finding",
     verification_status: str = "unverified",
@@ -270,7 +270,7 @@ async def create_memory(
     },
     summary="Get one memory record",
 )
-async def get_memory(
+def get_memory(
     memory_id: str = MemoryIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchMemoryService = Depends(get_memory_service),
@@ -301,7 +301,7 @@ async def get_memory(
     },
     summary="Update a memory record",
 )
-async def update_memory(
+def update_memory(
     memory_id: str = MemoryIdPath,
     content: Optional[str] = None,
     verification_status: Optional[str] = None,
@@ -341,7 +341,7 @@ async def update_memory(
     },
     summary="Delete a memory record",
 )
-async def delete_memory(
+def delete_memory(
     memory_id: str = MemoryIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchMemoryService = Depends(get_memory_service),

@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.factory import create_app
+from app.security.dependencies import get_current_user
 from app.services.container import (
     get_chat_service,
     get_research_service,
@@ -85,7 +86,11 @@ class TestErrorConsistency:
         _assert_error_shape(client.put("/health"), 405, "method_not_allowed")
 
     def test_422_invalid_research_payload(self, client: TestClient) -> None:
-        response = client.post("/research", json={"topic": "ab"})
+        client.app.dependency_overrides[get_current_user] = lambda: {"user_id": "u-1"}
+        try:
+            response = client.post("/research", json={"topic": "ab"})
+        finally:
+            client.app.dependency_overrides.pop(get_current_user, None)
         _assert_error_shape(response, 422, "validation_error")
         errors = response.json()["detail"]
         assert isinstance(errors, list) and errors
@@ -94,9 +99,12 @@ class TestErrorConsistency:
             assert "input" not in entry
 
     def test_422_invalid_chat_payload(self, client: TestClient) -> None:
-        _assert_error_shape(
-            client.post("/chat", json={"message": "   "}), 422, "validation_error"
-        )
+        client.app.dependency_overrides[get_current_user] = lambda: {"user_id": "u-1"}
+        try:
+            res = client.post("/chat", json={"message": "   "})
+        finally:
+            client.app.dependency_overrides.pop(get_current_user, None)
+        _assert_error_shape(res, 422, "validation_error")
 
     def test_403_forbidden_share(self, client: TestClient) -> None:
         # No report file exists, so authorization resolves to 404 before 403;

@@ -26,21 +26,23 @@ from app.schemas.agent_history import (
 from app.schemas.common import PaginationMeta
 from app.schemas.enums import AgentExecutionStatus, TimelineEventType
 from app.schemas.errors import ApiError
-from app.security.dependencies import get_current_user, get_optional_user
+from app.security.dependencies import get_current_user
 from app.services.agent_history_service import AgentHistoryService
 from app.services.container import get_agent_history_service
 
 router = APIRouter(tags=["Agent History"])
 
+_ID_PATTERN = r"^(?:[a-f0-9]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+
 ResearchIdPath = Path(
     ...,
-    pattern=r"^[a-zA-Z0-9_-]+$",
-    description="Research id.",
+    pattern=_ID_PATTERN,
+    description="Research id (32-char hex or UUID).",
 )
 ExecutionIdPath = Path(
     ...,
-    pattern=r"^[a-zA-Z0-9_-]+$",
-    description="Execution id.",
+    pattern=_ID_PATTERN,
+    description="Execution id (32-char hex or UUID).",
 )
 
 _AGENT_NAME_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
@@ -74,7 +76,7 @@ def _pagination(limit: int, offset: int, total: int, returned: int) -> Paginatio
     responses=_ERRORS,
     summary="List agent executions for a research run",
 )
-async def list_agent_executions(
+def list_agent_executions(
     research_id: str = ResearchIdPath,
     limit: int = Query(20, ge=1, le=100, description="Page size."),
     offset: int = Query(0, ge=0, le=1_000_000, description="Executions to skip."),
@@ -94,28 +96,21 @@ async def list_agent_executions(
         "started_at", description="Sort field."
     ),
     order: Literal["asc", "desc"] = Query("asc", description="Sort direction."),
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
     service: AgentHistoryService = Depends(get_agent_history_service),
 ) -> AgentExecutionsResponse:
-    owner_id = str(current_user.get("user_id") or "").strip() if current_user else ""
-    rows = []
-    total = 0
-    if owner_id:
-        try:
-            rows, total = service.list_executions(
-                research_id,
-                owner_id,
-                status=status,
-                agent_name=agent_name,
-                started_after=started_after,
-                started_before=started_before,
-                sort=sort,
-                order=order,
-                limit=limit,
-                offset=offset,
-            )
-        except Exception:
-            pass
+    rows, total = service.list_executions(
+        research_id,
+        _owner(current_user),
+        status=status,
+        agent_name=agent_name,
+        started_after=started_after,
+        started_before=started_before,
+        sort=sort,
+        order=order,
+        limit=limit,
+        offset=offset,
+    )
     records = [AgentExecutionRecord.model_validate(row) for row in rows]
     return AgentExecutionsResponse(
         research_id=research_id,
@@ -131,7 +126,7 @@ async def list_agent_executions(
     responses=_ERRORS,
     summary="Get one agent execution",
 )
-async def get_agent_execution(
+def get_agent_execution(
     research_id: str = ResearchIdPath,
     execution_id: str = ExecutionIdPath,
     current_user: dict = Depends(get_current_user),
@@ -147,7 +142,7 @@ async def get_agent_execution(
     responses=_ERRORS,
     summary="Chronological research timeline",
 )
-async def get_research_timeline(
+def get_research_timeline(
     research_id: str = ResearchIdPath,
     limit: int = Query(50, ge=1, le=200, description="Page size."),
     offset: int = Query(0, ge=0, le=1_000_000, description="Events to skip."),
@@ -187,7 +182,7 @@ async def get_research_timeline(
     responses=_ERRORS,
     summary="Aggregate progress for a research run",
 )
-async def get_research_progress(
+def get_research_progress(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: AgentHistoryService = Depends(get_agent_history_service),

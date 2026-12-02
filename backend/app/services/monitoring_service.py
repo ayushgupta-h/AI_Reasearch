@@ -64,9 +64,12 @@ class MonitoringService:
 
     def __init__(self, settings: Optional[Settings] = None) -> None:
         self._settings = settings or get_settings()
-        self._cache_lock = threading.Lock()
+        self._cache_lock = threading.RLock()
         self._cached_overview: Optional[Tuple[float, DashboardOverviewResponse]] = None
-        self._cache_ttl_seconds = 4.0  # short cache to prevent query bursts
+        self._cached_infra: Optional[Tuple[float, List[InfrastructureCard]]] = None
+        self._cached_providers: Optional[Tuple[float, List[AIProviderMonitoring]]] = None
+        self._cached_sources: Optional[Tuple[float, List[SearchSourceMonitoring]]] = None
+        self._cache_ttl_seconds = 10.0  # short TTL cache to prevent probe stampedes
 
     # ── High-level aggregate ─────────────────────────────────────────────────
 
@@ -77,54 +80,59 @@ class MonitoringService:
             if now - cached_at < self._cache_ttl_seconds:
                 return cached_data
 
-        overview = self.get_system_overview()
-        infra = self.get_infrastructure()
-        providers = self.get_providers()
-        search_sources = self.get_search_sources()
-        research_exec = self.get_research_executions()
-        agent_stages = self.get_agent_metrics()
-        api_perf = self.get_api_performance()
-        llm_usage = self.get_llm_usage()
-        storage = self.get_storage()
-        events = self.get_recent_events()
-
-        # Recalculate top-level status based on critical dependencies
-        worst_status = "operational"
-        infra_statuses = {c.id: c.status for c in infra}
-
-        if infra_statuses.get("fastapi") in ("unavailable", "error"):
-            worst_status = "unavailable"
-        elif infra_statuses.get("postgres") == "unavailable":
-            worst_status = "degraded"
-        elif infra_statuses.get("chromadb") == "unavailable":
-            worst_status = "degraded"
-        elif infra_statuses.get("storage") in ("unavailable", "degraded"):
-            worst_status = "degraded"
-
-        # Check provider availability
-        ready_providers = sum(1 for p in providers if p.configured and p.reachability in ("available", "reachable"))
-        if ready_providers == 0:
-            worst_status = "degraded" if worst_status == "operational" else worst_status
-
-        overview.status = worst_status
-
-        response = DashboardOverviewResponse(
-            overview=overview,
-            infrastructure=infra,
-            providers=providers,
-            search_sources=search_sources,
-            research_execution=research_exec,
-            agent_stages=agent_stages,
-            api_performance=api_perf,
-            llm_usage=llm_usage,
-            storage=storage,
-            recent_events=events,
-        )
-
         with self._cache_lock:
-            self._cached_overview = (now, response)
+            now = time.monotonic()
+            if not force_refresh and self._cached_overview:
+                cached_at, cached_data = self._cached_overview
+                if now - cached_at < self._cache_ttl_seconds:
+                    return cached_data
 
-        return response
+            overview = self.get_system_overview()
+            infra = self.get_infrastructure(force_refresh=force_refresh)
+            providers = self.get_providers(force_refresh=force_refresh)
+            search_sources = self.get_search_sources(force_refresh=force_refresh)
+            research_exec = self.get_research_executions()
+            agent_stages = self.get_agent_metrics()
+            api_perf = self.get_api_performance()
+            llm_usage = self.get_llm_usage()
+            storage = self.get_storage()
+            events = self.get_recent_events()
+
+            # Recalculate top-level status based on critical dependencies
+            worst_status = "operational"
+            infra_statuses = {c.id: c.status for c in infra}
+
+            if infra_statuses.get("fastapi") in ("unavailable", "error"):
+                worst_status = "unavailable"
+            elif infra_statuses.get("postgres") == "unavailable":
+                worst_status = "degraded"
+            elif infra_statuses.get("chromadb") == "unavailable":
+                worst_status = "degraded"
+            elif infra_statuses.get("storage") in ("unavailable", "degraded"):
+                worst_status = "degraded"
+
+            # Check provider availability
+            ready_providers = sum(1 for p in providers if p.configured and p.reachability in ("available", "reachable"))
+            if ready_providers == 0:
+                worst_status = "degraded" if worst_status == "operational" else worst_status
+
+            overview.status = worst_status
+
+            response = DashboardOverviewResponse(
+                overview=overview,
+                infrastructure=infra,
+                providers=providers,
+                search_sources=search_sources,
+                research_execution=research_exec,
+                agent_stages=agent_stages,
+                api_performance=api_perf,
+                llm_usage=llm_usage,
+                storage=storage,
+                recent_events=events,
+            )
+
+            self._cached_overview = (time.monotonic(), response)
+            return response
 
     # ── Section A: System Overview ───────────────────────────────────────────
 
@@ -143,7 +151,24 @@ class MonitoringService:
 
     # ── Section B: Core Infrastructure ───────────────────────────────────────
 
-    def get_infrastructure(self) -> List[InfrastructureCard]:
+    def get_infrastructure(self, *, force_refresh: bool = False) -> List[InfrastructureCard]:
+        now = time.monotonic()
+        if not force_refresh and self._cached_infra:
+            cached_at, cached_data = self._cached_infra
+            if now - cached_at < self._cache_ttl_seconds:
+                return cached_data
+
+        with self._cache_lock:
+            now = time.monotonic()
+            if not force_refresh and self._cached_infra:
+                cached_at, cached_data = self._cached_infra
+                if now - cached_at < self._cache_ttl_seconds:
+                    return cached_data
+            cards = self._collect_infrastructure()
+            self._cached_infra = (time.monotonic(), cards)
+            return cards
+
+    def _collect_infrastructure(self) -> List[InfrastructureCard]:
         cards: List[InfrastructureCard] = []
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -391,11 +416,53 @@ class MonitoringService:
             )
         )
 
+        # 7. Crawl4AI Self-Hosted Browser Scraper Worker
+        try:
+            from app.services.crawl4ai_scraper import Crawl4AIScraperService
+
+            c4a_health = Crawl4AIScraperService(self._settings).check_health()
+        except Exception as exc:
+            c4a_health = {
+                "status": "unavailable",
+                "latency_ms": None,
+                "details": {},
+                "error_message": redact(str(exc)),
+            }
+
+        cards.append(
+            InfrastructureCard(
+                id="crawl4ai",
+                name="Web Scraper (Firecrawl / Crawl4AI)",
+                status=str(c4a_health.get("status") or "not_configured"),
+                latency_ms=c4a_health.get("latency_ms"),
+                last_checked=now_iso,
+                details=c4a_health.get("details") or {},
+                error_message=c4a_health.get("error_message"),
+            )
+        )
+
         return cards
 
     # ── Section C: AI Providers ──────────────────────────────────────────────
 
-    def get_providers(self) -> List[AIProviderMonitoring]:
+    def get_providers(self, *, force_refresh: bool = False) -> List[AIProviderMonitoring]:
+        now = time.monotonic()
+        if not force_refresh and self._cached_providers:
+            cached_at, cached_data = self._cached_providers
+            if now - cached_at < self._cache_ttl_seconds:
+                return cached_data
+
+        with self._cache_lock:
+            now = time.monotonic()
+            if not force_refresh and self._cached_providers:
+                cached_at, cached_data = self._cached_providers
+                if now - cached_at < self._cache_ttl_seconds:
+                    return cached_data
+            cards = self._collect_providers()
+            self._cached_providers = (time.monotonic(), cards)
+            return cards
+
+    def _collect_providers(self) -> List[AIProviderMonitoring]:
         provider_cards: List[AIProviderMonitoring] = []
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -462,7 +529,24 @@ class MonitoringService:
 
     # ── Section D: Research Sources ──────────────────────────────────────────
 
-    def get_search_sources(self) -> List[SearchSourceMonitoring]:
+    def get_search_sources(self, *, force_refresh: bool = False) -> List[SearchSourceMonitoring]:
+        now = time.monotonic()
+        if not force_refresh and self._cached_sources:
+            cached_at, cached_data = self._cached_sources
+            if now - cached_at < self._cache_ttl_seconds:
+                return cached_data
+
+        with self._cache_lock:
+            now = time.monotonic()
+            if not force_refresh and self._cached_sources:
+                cached_at, cached_data = self._cached_sources
+                if now - cached_at < self._cache_ttl_seconds:
+                    return cached_data
+            sources = self._collect_search_sources()
+            self._cached_sources = (time.monotonic(), sources)
+            return sources
+
+    def _collect_search_sources(self) -> List[SearchSourceMonitoring]:
         now_iso = datetime.now(timezone.utc).isoformat()
         sources: List[SearchSourceMonitoring] = [
             SearchSourceMonitoring(
@@ -539,20 +623,50 @@ class MonitoringService:
                 id="pubmed",
                 name="PubMed Central",
                 category="Biomedical Database",
-                configured=False,
-                access_type="Not Configured",
-                reachability="not_implemented",
-                rate_limit_info="Requires NCBI E-Utilities adapter",
+                configured=True,
+                access_type="Public / Free",
+                reachability="operational",
+                rate_limit_info="NCBI E-Utilities (3 req/s)",
                 last_checked=now_iso,
             ),
             SearchSourceMonitoring(
                 id="semantic_scholar",
                 name="Semantic Scholar Graph",
                 category="Academic Knowledge Graph",
-                configured=False,
-                access_type="Not Configured",
-                reachability="not_implemented",
-                rate_limit_info="Requires S2 Partner API key",
+                configured=True,
+                access_type="API Key Optional" if not self._settings.semantic_scholar_api_key else "API Key Configured",
+                reachability="operational",
+                rate_limit_info="Public Graph API (or 1 req/s w/ key)",
+                last_checked=now_iso,
+            ),
+            SearchSourceMonitoring(
+                id="openalex",
+                name="OpenAlex Scholarly Works",
+                category="Academic Knowledge Graph",
+                configured=True,
+                access_type="Public / Free",
+                reachability="operational",
+                rate_limit_info="Polite pool (10 req/s)",
+                last_checked=now_iso,
+            ),
+            SearchSourceMonitoring(
+                id="crossref",
+                name="Crossref DOI Registry",
+                category="Academic Metadata",
+                configured=True,
+                access_type="Public / Free",
+                reachability="operational",
+                rate_limit_info="Crossref REST polite pool",
+                last_checked=now_iso,
+            ),
+            SearchSourceMonitoring(
+                id="firecrawl",
+                name="Firecrawl Web Search",
+                category="General Web",
+                configured=bool(self._settings.firecrawl_api_key),
+                access_type="API Key Required",
+                reachability="operational" if self._settings.firecrawl_api_key else "missing_key",
+                rate_limit_info="Firecrawl API /v1/search & /v1/batch/scrape",
                 last_checked=now_iso,
             ),
         ]

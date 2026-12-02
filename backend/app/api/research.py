@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Optional
+from pathlib import Path
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -13,7 +14,7 @@ from app.events import ResearchStreamService
 from app.schemas.errors import ApiError
 from app.schemas.requests import ChatRequest, ResearchRunRequest
 from app.schemas.responses import ChatResponse
-from app.security.dependencies import get_current_user, get_optional_user
+from app.security.dependencies import get_current_user
 from app.services.chat_service import ChatService
 from app.services.container import (
     get_chat_service,
@@ -43,6 +44,7 @@ router = APIRouter()
                 }
             },
         },
+        401: {"model": ApiError, "description": "Authentication required."},
         503: {
             "model": ApiError,
             "description": "Every configured LLM provider failed.",
@@ -51,11 +53,11 @@ router = APIRouter()
 )
 async def run_research(
     request: ResearchRunRequest,
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
     service: ResearchService = Depends(get_research_service),
 ) -> StreamingResponse:
     """Start a multi-agent research pipeline and stream progress as SSE."""
-    user_id = current_user.get("user_id") if current_user else None
+    user_id = str(current_user.get("user_id") or "").strip()
     return StreamingResponse(
         service.stream(request, user_id),
         media_type="text/event-stream",
@@ -147,24 +149,223 @@ async def stream_research_events(
     )
 
 
+def _build_session_chat_context(container: Any, session_id: str, owner_id: str) -> str:
+    """Assemble owner-scoped report, source, and claim context for session follow-up chat."""
+    if not container or not session_id or not owner_id:
+        return ""
+    blocks: List[str] = []
+    sess = container.sessions.get_session(session_id, user_id=owner_id)
+    if not isinstance(sess, dict):
+        return ""
+
+    topic = str(sess.get("topic") or sess.get("title") or sess.get("query") or "").strip()
+    if topic:
+        blocks.append(f"INVESTIGATION TOPIC: {topic}")
+
+    report_text = str(sess.get("report_content") or sess.get("final_report") or "").strip()
+    saved_path = sess.get("saved_report_path")
+    if not report_text and saved_path:
+        try:
+            fname = Path(str(saved_path)).name
+            resolved = container.reports.resolve_path(fname, user_id=owner_id)
+            if resolved.is_file():
+                report_text = resolved.read_text(encoding="utf-8", errors="ignore")
+        except Exception:
+            report_text = ""
+
+    if not report_text:
+        try:
+            rep_rows, _ = container.report_management.list_reports(session_id, owner_id, limit=1)
+            rep = rep_rows[0] if rep_rows else None
+            if isinstance(rep, dict):
+                report_text = str(
+                    rep.get("content_markdown") or rep.get("content") or rep.get("markdown") or ""
+                ).strip()
+        except Exception:
+            pass
+
+    if report_text:
+        blocks.append(f"GENERATED RESEARCH REPORT:\n{report_text[:14000]}")
+
+    sources = sess.get("search_results_raw") or sess.get("sources") or []
+    if not sources:
+        try:
+            src_rows, _ = container.source_service.list_sources(
+                owner_id=owner_id, session_id=session_id, limit=15
+            )
+            sources = src_rows or []
+        except Exception:
+            sources = []
+    if sources:
+        src_lines = []
+        for idx, src in enumerate(sources[:15], start=1):
+            if not isinstance(src, dict):
+                continue
+            title = str(src.get("title") or src.get("url") or f"Source {idx}").strip()
+            url = str(src.get("url") or "").strip()
+            snippet = str(src.get("snippet") or src.get("content") or "")[:240].strip()
+            line = f"[{idx}] {title}" + (f" ({url})" if url else "")
+            if snippet:
+                line += f" — {snippet}"
+            src_lines.append(line)
+        if src_lines:
+            blocks.append("VERIFIED SOURCES:\n" + "\n".join(src_lines))
+
+    claims = sess.get("claims") or sess.get("claim_verification_results") or []
+    if claims:
+        claim_lines = []
+        for cl in claims[:15]:
+            if not isinstance(cl, dict):
+                continue
+            txt = str(cl.get("text") or cl.get("claim_text") or "").strip()
+            st = str(cl.get("status") or cl.get("verification_status") or "verified")
+            if txt:
+                claim_lines.append(f"- ({st}) {txt}")
+        if claim_lines:
+            blocks.append("EXTRACTED & VERIFIED CLAIMS:\n" + "\n".join(claim_lines))
+
+    return "\n\n".join(blocks)
+
+
+def _build_project_chat_context(
+    container: Any, project_id: str, owner_id: str, question: str
+) -> str:
+    """Assemble owner-scoped project overview, sessions, documents, and memory context."""
+    if not container or not project_id or not owner_id:
+        return ""
+    project = container.projects.get_project(project_id, owner_id)
+    blocks: List[str] = [
+        f"PROJECT: {project.get('name', 'Untitled Project')}\n"
+        f"DOMAIN: {project.get('research_domain') or 'general'}\n"
+        f"DESCRIPTION: {project.get('description') or 'None'}"
+    ]
+
+    try:
+        all_sessions = container.sessions.list_sessions(user_id=owner_id) or []
+        proj_sessions = [
+            s for s in all_sessions if str(s.get("project_id") or "") == str(project_id)
+        ]
+        if proj_sessions:
+            sess_blocks = []
+            for s in proj_sessions[:6]:
+                sid = str(s.get("id") or s.get("session_id") or "")
+                title = str(s.get("title") or s.get("topic") or s.get("query") or sid)
+                status = str(s.get("status") or "unknown")
+                excerpt = str(s.get("report_content") or s.get("final_report") or "")[:1800].strip()
+                if not excerpt and s.get("saved_report_path"):
+                    try:
+                        fname = Path(str(s["saved_report_path"])).name
+                        resolved = container.reports.resolve_path(fname, user_id=owner_id)
+                        if resolved.is_file():
+                            excerpt = resolved.read_text(encoding="utf-8", errors="ignore")[:1800].strip()
+                    except Exception:
+                        pass
+                entry = f"• Session '{title}' [{status}]"
+                if excerpt:
+                    entry += f"\n  Report excerpt: {excerpt}"
+                sess_blocks.append(entry)
+            blocks.append("PROJECT RESEARCH SESSIONS:\n" + "\n".join(sess_blocks))
+    except Exception:
+        pass
+
+    try:
+        docs_res = container.documents.list_documents(
+            owner_id, project_id=project_id, limit=8
+        )
+        docs = docs_res[0] if isinstance(docs_res, tuple) else (docs_res or [])
+        if docs:
+            doc_blocks = []
+            for idx, doc in enumerate(docs[:6], start=1):
+                if not isinstance(doc, dict):
+                    continue
+                did = str(doc.get("document_id") or doc.get("id") or "")
+                name = str(doc.get("original_filename") or did)
+                preview_txt = ""
+                try:
+                    prev = container.documents.get_document_preview(did, owner_id)
+                    pages = prev.get("pages") or []
+                    if pages:
+                        preview_txt = " ".join(str(p.get("text") or "")[:700] for p in pages[:2])
+                    elif prev.get("preview_text"):
+                        preview_txt = str(prev["preview_text"])[:1400]
+                except Exception:
+                    pass
+                doc_blocks.append(
+                    f"[DOC {idx}: {name}]\n{preview_txt.strip() or 'Metadata indexed (no text preview available).'}"
+                )
+            blocks.append("PROJECT REFERENCE DOCUMENTS:\n" + "\n\n".join(doc_blocks))
+    except Exception:
+        pass
+
+    try:
+        from app.services.research_memory_store import ResearchMemoryStore
+
+        store = ResearchMemoryStore(user_id=owner_id, project_id=project_id)
+        mems = store.search_memories(query=question, k=6) or []
+        if mems:
+            mem_lines = [
+                f"[MEMORY {i}] {str(m.get('content') or '')[:600]}"
+                for i, m in enumerate(mems, start=1)
+                if m.get("content")
+            ]
+            if mem_lines:
+                blocks.append("RETRIEVED PROJECT PASSAGES:\n" + "\n".join(mem_lines))
+    except Exception:
+        pass
+
+    return "\n\n".join(blocks)
+
+
 @router.post(
     "/chat",
     response_model=ChatResponse,
     tags=["Research"],
+    summary="Ask a grounded chat or follow-up question",
     responses={
+        401: {"model": ApiError, "description": "Authentication required."},
+        404: {"model": ApiError, "description": "Referenced project not found."},
         503: {
             "model": ApiError,
             "description": "Every configured LLM provider failed.",
-        }
+        },
     },
 )
 async def chat(
     request: ChatRequest,
+    raw_request: Request,
+    current_user: dict = Depends(get_current_user),
     service: ChatService = Depends(get_chat_service),
 ) -> ChatResponse:
-    """Single-turn chat answer from the first available LLM provider.
+    """Multi-turn chat grounded in an active research session or project when specified."""
+    owner_id = str(current_user.get("user_id") or "")
+    container = getattr(getattr(raw_request, "app", None), "state", None)
+    container = getattr(container, "container", None)
 
-    Returns HTTP 503 with a sanitised explanation when every provider fails.
-    """
-    reply, provider = await run_in_threadpool(service.complete, request.message)
+    grounded_context = ""
+    if request.project_id:
+        grounded_context = await run_in_threadpool(
+            _build_project_chat_context,
+            container,
+            request.project_id,
+            owner_id,
+            request.message,
+        )
+    elif request.session_id:
+        grounded_context = await run_in_threadpool(
+            _build_session_chat_context,
+            container,
+            request.session_id,
+            owner_id,
+        )
+
+    if grounded_context or request.history:
+        reply, provider = await run_in_threadpool(
+            lambda: service.complete(
+                request.message,
+                context=grounded_context or None,
+                history=request.history,
+            )
+        )
+    else:
+        reply, provider = await run_in_threadpool(service.complete, request.message)
     return ChatResponse(reply=reply, provider=provider)

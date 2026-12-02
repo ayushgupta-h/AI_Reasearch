@@ -118,6 +118,19 @@ class LocalResearchExecutor:
                 project_id=getattr(request, "project_id", None),
                 config=runtime_config,
             )
+        if "research_mode" in run_parameters:
+            run_kwargs["research_mode"] = getattr(request, "research_mode", "simple")
+        if (
+            self._checkpointer is not None
+            and not getattr(request, "require_plan_approval", False)
+            and hasattr(self._checkpointer, "delete_thread")
+        ):
+            # Clear any leftover checkpoint from an earlier failed provider attempt
+            # so a fallback provider starts cleanly instead of hitting partial state.
+            try:
+                self._checkpointer.delete_thread(session_id, owner_id)
+            except Exception:
+                logger.debug("executor.clear_thread_skipped")
         state: Any = orchestrator.run(**run_kwargs)
         if not isinstance(state, Mapping):
             raise OrchestrationError("The research pipeline returned an invalid state.")

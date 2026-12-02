@@ -71,7 +71,7 @@ def _pagination(limit: int, offset: int, total: int, returned: int) -> Paginatio
     responses=_AUTH_ERRORS,
     summary="Create a project",
 )
-async def create_project(
+def create_project(
     payload: ProjectCreateRequest,
     current_user: dict = Depends(get_current_user),
     service: ProjectService = Depends(get_project_service),
@@ -87,7 +87,7 @@ async def create_project(
     responses=_AUTH_ERRORS,
     summary="List the caller's projects",
 )
-async def list_projects(
+def list_projects(
     limit: int = Query(20, ge=1, le=100, description="Page size."),
     offset: int = Query(0, ge=0, le=1_000_000, description="Items to skip."),
     status: Optional[ProjectStatus] = Query(None, description="Filter by project status."),
@@ -134,7 +134,7 @@ async def list_projects(
     responses=_AUTH_ERRORS,
     summary="Get one project",
 )
-async def get_project(
+def get_project(
     project_id: UUID,
     current_user: dict = Depends(get_current_user),
     service: ProjectService = Depends(get_project_service),
@@ -154,7 +154,7 @@ async def get_project(
     },
     summary="Update a project",
 )
-async def update_project(
+def update_project(
     project_id: UUID,
     payload: ProjectUpdateRequest,
     current_user: dict = Depends(get_current_user),
@@ -171,7 +171,7 @@ async def update_project(
     responses=_AUTH_ERRORS,
     summary="Delete a project and its research sessions",
 )
-async def delete_project(
+def delete_project(
     project_id: UUID,
     current_user: dict = Depends(get_current_user),
     service: ProjectService = Depends(get_project_service),
@@ -191,7 +191,7 @@ async def delete_project(
     responses=_AUTH_ERRORS,
     summary="Create a research session in a project",
 )
-async def create_project_research(
+def create_project_research(
     project_id: UUID,
     payload: ResearchCreateRequest,
     current_user: dict = Depends(get_current_user),
@@ -211,7 +211,7 @@ async def create_project_research(
     },
     summary="List research sessions in a project",
 )
-async def list_project_research(
+def list_project_research(
     project_id: UUID,
     limit: int = Query(20, ge=1, le=100, description="Page size."),
     offset: int = Query(0, ge=0, le=1_000_000, description="Items to skip."),

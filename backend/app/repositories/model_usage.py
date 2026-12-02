@@ -83,7 +83,7 @@ class ModelUsageRepository:
         with self._schema_lock:
             if self._schema_ready:
                 return
-            self._db.execute(_CREATEATE_USAGE)
+            self._db.execute(_CREATE_USAGE)
             self._db.execute(_CREATE_FALLBACKS)
             for statement in _CREATE_INDEXES:
                 self._db.execute(statement)
@@ -197,7 +197,7 @@ class ModelUsageRepository:
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE research_id = ? AND user_id = ?
@@ -209,7 +209,7 @@ class ModelUsageRepository:
             SELECT provider, COUNT(*) AS requests,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE research_id = ? AND user_id = ?
@@ -257,7 +257,7 @@ class ModelUsageRepository:
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE user_id = ?
@@ -280,7 +280,7 @@ class ModelUsageRepository:
             SELECT provider, COUNT(*) AS requests,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE user_id = ?
@@ -305,15 +305,15 @@ class ModelUsageRepository:
             (user_id,),
         )
         return {
-            "requests": int((totals or {}).get("requests", 0)),
-            "input_tokens": int((totals or {}).get("input_tokens", 0)),
-            "output_tokens": int((totals or {}).get("output_tokens", 0)),
-            "total_tokens": int((totals or {}).get("total_tokens", 0)),
+            "requests": int((totals or {}).get("requests") or 0),
+            "input_tokens": int((totals or {}).get("input_tokens") or 0),
+            "output_tokens": int((totals or {}).get("output_tokens") or 0),
+            "total_tokens": int((totals or {}).get("total_tokens") or 0),
             "estimated_cost_usd": float(
-                (totals or {}).get("estimated_cost_usd", 0.0)
+                (totals or {}).get("estimated_cost_usd") or 0.0
             ),
-            "failures": int((totals or {}).get("failures", 0)),
-            "fallbacks": int((fallbacks or {}).get("fallbacks", 0)),
+            "failures": int((totals or {}).get("failures") or 0),
+            "fallbacks": int((fallbacks or {}).get("fallbacks") or 0),
             "per_research": by_research,
             "per_provider": by_provider,
             "per_agent": by_agent,
@@ -328,7 +328,7 @@ class ModelUsageRepository:
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE user_id = ?
@@ -346,7 +346,7 @@ class ModelUsageRepository:
                    COALESCE(SUM(output_tokens), 0) AS output_tokens,
                    COALESCE(SUM(total_tokens), 0) AS total_tokens,
                    COALESCE(SUM(estimated_cost_usd), 0) AS estimated_cost_usd,
-                   SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END)
+                   COALESCE(SUM(CASE WHEN request_status = 'failed' THEN 1 ELSE 0 END), 0)
                        AS failures
               FROM model_usage
              WHERE user_id = ?

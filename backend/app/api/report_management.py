@@ -25,7 +25,7 @@ from app.schemas.report_management import (
     ReportVersionsResponse,
     ResearchReportsResponse,
 )
-from app.security.dependencies import get_current_user, get_optional_user
+from app.security.dependencies import get_current_user
 from app.services.container import get_report_management_service
 from app.services.report_management_service import ReportManagementService
 
@@ -48,9 +48,9 @@ except ValueError:
 
 router = APIRouter(tags=["Reports"])
 
-_REPORT_ID = r"^[a-zA-Z0-9_-]+$"
-ReportIdPath = Path(..., pattern=_REPORT_ID, description="Report id.")
-VersionIdPath = Path(..., pattern=_REPORT_ID, description="Version id.")
+_REPORT_ID = r"^(?:[a-f0-9]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+ReportIdPath = Path(..., pattern=r"^[a-f0-9]{32}$", description="Report id.")
+VersionIdPath = Path(..., pattern=r"^[a-f0-9]{32}$", description="Version id.")
 ResearchIdPath = Path(..., pattern=_REPORT_ID, description="Research id.")
 
 _ERRORS = {
@@ -85,7 +85,7 @@ def _pagination(limit: int, offset: int, total: int, returned: int) -> Paginatio
     responses=_ERRORS,
     summary="List reports for a research run",
 )
-async def list_research_reports(
+def list_research_reports(
     research_id: str = ResearchIdPath,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0, le=1_000_000),
@@ -94,25 +94,18 @@ async def list_research_reports(
         "created_at"
     ),
     order: Literal["asc", "desc"] = Query("desc"),
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
     service: ReportManagementService = Depends(get_report_management_service),
 ) -> ResearchReportsResponse:
-    owner_id = str(current_user.get("user_id") or "").strip() if current_user else ""
-    rows = []
-    total = 0
-    if owner_id:
-        try:
-            rows, total = service.list_reports(
-                research_id,
-                owner_id,
-                status=status,
-                sort=sort,
-                order=order,
-                limit=limit,
-                offset=offset,
-            )
-        except Exception:
-            pass
+    rows, total = service.list_reports(
+        research_id,
+        _owner(current_user),
+        status=status,
+        sort=sort,
+        order=order,
+        limit=limit,
+        offset=offset,
+    )
     reports = [ReportRecord.model_validate(row) for row in rows]
     return ResearchReportsResponse(
         research_id=research_id,
@@ -128,7 +121,7 @@ async def list_research_reports(
     responses=_ERRORS,
     summary="Get report metadata",
 )
-async def get_report(
+def get_report(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ReportManagementService = Depends(get_report_management_service),
@@ -144,7 +137,7 @@ async def get_report(
     responses=_ERRORS,
     summary="List immutable report versions",
 )
-async def list_report_versions(
+def list_report_versions(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ReportManagementService = Depends(get_report_management_service),
@@ -162,7 +155,7 @@ async def list_report_versions(
     responses=_ERRORS,
     summary="Get one report version including its Markdown body",
 )
-async def get_report_version(
+def get_report_version(
     report_id: str = ReportIdPath,
     version_id: str = VersionIdPath,
     current_user: dict = Depends(get_current_user),
@@ -205,7 +198,7 @@ async def export_report_version(
     responses=_ERRORS,
     summary="Create a new immutable report version",
 )
-async def create_report_version(
+def create_report_version(
     report_id: str = ReportIdPath,
     payload: ReportVersionCreateRequest = Body(...),
     current_user: dict = Depends(get_current_user),
@@ -222,7 +215,7 @@ async def create_report_version(
     responses=_ERRORS,
     summary="Delete a report and all of its versions",
 )
-async def delete_report(
+def delete_report(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ReportManagementService = Depends(get_report_management_service),

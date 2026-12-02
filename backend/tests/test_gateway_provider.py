@@ -225,4 +225,4 @@ class TestGatewaySettings:
         assert settings.gateway_enabled is True
         assert settings.gateway_ready is True
         assert settings.default_provider == "groq"
-        assert settings.gateway_model_name == "groq/openai/gpt-oss-120b"
+        assert settings.gateway_model_name == "groq/llama-3.3-70b-versatile"

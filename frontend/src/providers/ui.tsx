@@ -53,16 +53,20 @@ export function UiProvider({ children }: { children: ReactNode }) {
     <UiContext.Provider value={{ theme, setTheme, toast: { push } }}>
       {children}
       {/* Toast rendering container */}
-      <div className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm pointer-events-none"
+      >
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`pointer-events-auto rounded-lg px-4 py-2.5 text-[13px] shadow-lg border transition-all transform translate-y-0 opacity-100 ${
+            className={`pointer-events-auto pioneer-toast backdrop-blur-xl rounded-lg px-4 py-2.5 text-[13px] border shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_16px_36px_-10px_rgba(0,0,0,0.85)] ${
               t.type === 'error'
-                ? 'bg-red-950 border-red-800 text-red-200'
+                ? 'bg-[#150A0A]/95 border-red-500/35 text-red-200'
                 : t.type === 'success'
-                ? 'bg-emerald-950 border-emerald-800 text-emerald-200'
-                : 'bg-zinc-900 border-zinc-700 text-zinc-100'
+                ? 'bg-[#09140E]/95 border-emerald-500/35 text-emerald-200'
+                : 'bg-[#0D0D0D]/95 border-white/20 text-white'
             }`}
           >
             {t.message}

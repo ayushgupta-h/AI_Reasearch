@@ -185,3 +185,36 @@ export async function downloadExport(sessionId: string, format: 'markdown' | 'pd
   URL.revokeObjectURL(downloadUrl);
 }
 
+export async function downloadComparisonExport(
+  comparisonId: string,
+  format: 'markdown' | 'pdf' | 'docx'
+): Promise<void> {
+  const token = getAccessToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+
+  const fmt = format === 'markdown' ? 'md' : format;
+  const res = await fetch(`${API_BASE}/report-comparisons/${comparisonId}/export?format=${encodeURIComponent(fmt)}`, {
+    method: 'GET',
+    headers,
+  });
+
+  if (!res.ok) {
+    throw new Error(`Comparison export failed (${res.status}): ${res.statusText}`);
+  }
+
+  const blob = await res.blob();
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/);
+  const filename = match ? match[1] : `comparison_${comparisonId.slice(0, 8)}.${fmt}`;
+
+  const downloadUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = downloadUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(downloadUrl);
+}
+

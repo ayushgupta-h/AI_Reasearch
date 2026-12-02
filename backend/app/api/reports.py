@@ -30,7 +30,7 @@ _AUTH_ERRORS = {
     tags=["Reports"],
     responses=_AUTH_ERRORS,
 )
-async def get_report_share_link(
+def get_report_share_link(
     filename: str,
     current_user: dict = Depends(get_current_user),
     service: ReportService = Depends(get_report_service),
@@ -44,7 +44,7 @@ async def get_report_share_link(
     tags=["Reports"],
     responses=_AUTH_ERRORS,
 )
-async def get_report_file(
+def get_report_file(
     filename: str,
     share: Optional[str] = Query(None),
     token: Optional[str] = Query(None),

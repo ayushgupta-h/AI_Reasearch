@@ -50,7 +50,7 @@ def _owner(current_user: dict) -> str:
     responses=_AUTH_ERRORS,
     summary="Get one research session",
 )
-async def get_research(
+def get_research(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: ProjectService = Depends(get_project_service),
@@ -108,7 +108,7 @@ async def get_research(
     },
     summary="Update a research session",
 )
-async def update_research(
+def update_research(
     payload: ResearchUpdateRequest,
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
@@ -124,7 +124,7 @@ async def update_research(
     responses=_AUTH_ERRORS,
     summary="Delete a research session",
 )
-async def delete_research(
+def delete_research(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: ProjectService = Depends(get_project_service),

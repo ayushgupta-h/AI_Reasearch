@@ -57,7 +57,7 @@ def _owner(current_user: dict) -> str:
     responses=_ERRORS,
     summary="Compare two research reports",
 )
-async def create_report_comparison(
+def create_report_comparison(
     req: CreateComparisonRequest,
     current_user: dict = Depends(get_current_user),
     service: ReportComparisonService = Depends(get_report_comparison_service),
@@ -79,7 +79,7 @@ async def create_report_comparison(
     responses=_ERRORS,
     summary="List saved report comparisons",
 )
-async def list_report_comparisons(
+def list_report_comparisons(
     limit: int = Query(50, ge=1, le=100),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -94,7 +94,7 @@ async def list_report_comparisons(
     responses=_ERRORS,
     summary="Get report comparison details",
 )
-async def get_report_comparison(
+def get_report_comparison(
     comparison_id: str = Path(..., description="Comparison ID"),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -112,7 +112,7 @@ async def get_report_comparison(
     responses=_ERRORS,
     summary="Delete a report comparison",
 )
-async def delete_report_comparison(
+def delete_report_comparison(
     comparison_id: str = Path(..., description="Comparison ID"),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -127,7 +127,7 @@ async def delete_report_comparison(
     responses=_ERRORS,
     summary="Chat across both compared reports",
 )
-async def chat_comparison(
+def chat_comparison(
     comparison_id: str = Path(..., description="Comparison ID"),
     req: ComparisonChatRequest = Body(...),
     current_user: dict = Depends(get_current_user),
@@ -143,7 +143,7 @@ async def chat_comparison(
     responses=_ERRORS,
     summary="List chat messages for a report comparison",
 )
-async def list_comparison_messages(
+def list_comparison_messages(
     comparison_id: str = Path(..., description="Comparison ID"),
     current_user: dict = Depends(get_current_user),
 ) -> Dict[str, Any]:
@@ -163,7 +163,7 @@ async def list_comparison_messages(
     responses=_ERRORS,
     summary="Export comparison analysis to PDF, DOCX or Markdown",
 )
-async def export_comparison_report(
+def export_comparison_report(
     comparison_id: str = Path(..., description="Comparison ID"),
     format: str = Query("pdf", description="pdf, docx, or markdown"),
     current_user: dict = Depends(get_current_user),

@@ -57,7 +57,7 @@ def _owner(current_user: dict) -> str:
     responses=_ERRORS,
     summary="List notifications",
 )
-async def list_notifications(
+def list_notifications(
     read: Optional[bool] = Query(
         None, description="Filter by read/unread status."
     ),
@@ -100,7 +100,7 @@ async def list_notifications(
     responses=_ERRORS,
     summary="Count unread notifications",
 )
-async def count_unread(
+def count_unread(
     current_user: dict = Depends(get_current_user),
     service: NotificationService = Depends(get_notification_service),
 ) -> dict:
@@ -116,7 +116,7 @@ async def count_unread(
     responses=_ERRORS,
     summary="Mark one notification as read",
 )
-async def mark_read(
+def mark_read(
     notification_id: str = NotificationIdPath,
     current_user: dict = Depends(get_current_user),
     service: NotificationService = Depends(get_notification_service),
@@ -135,7 +135,7 @@ async def mark_read(
     responses=_ERRORS,
     summary="Mark all notifications as read",
 )
-async def mark_all_read(
+def mark_all_read(
     current_user: dict = Depends(get_current_user),
     service: NotificationService = Depends(get_notification_service),
 ) -> dict:
@@ -151,7 +151,7 @@ async def mark_all_read(
     responses=_ERRORS,
     summary="Delete one notification",
 )
-async def delete_notification(
+def delete_notification(
     notification_id: str = NotificationIdPath,
     current_user: dict = Depends(get_current_user),
     service: NotificationService = Depends(get_notification_service),

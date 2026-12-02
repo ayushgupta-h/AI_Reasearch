@@ -192,3 +192,55 @@ def test_comparison_authorization(client):
         },
     )
     assert bad_comp.status_code in (404, 403, 401)
+
+
+def test_deterministic_fallback_produces_five_general_categories_without_page_markers():
+    """Verify deterministic comparison emits 5 clean general categories without '--- Page N ---' noise."""
+    from unittest.mock import MagicMock
+    from app.config import Settings
+    from app.services.report_comparison_service import ReportComparisonService
+
+    svc = ReportComparisonService(
+        settings=Settings(),
+        chat_service=MagicMock(),
+        document_service=MagicMock(),
+        session_service=MagicMock(),
+        report_service=MagicMock(),
+    )
+    rep_a = {
+        "id": "a",
+        "title": "gpt.pdf",
+        "type": "uploaded",
+        "full_text": "--- Page 1 ---\n1\nSurvey of transformer applications across healthcare and finance.",
+        "sections": [
+            {
+                "title": "Overview",
+                "content": "--- Page 1 ---\n1\nSurvey of transformer applications across healthcare, education, and finance.",
+            }
+        ],
+    }
+    rep_b = {
+        "id": "b",
+        "title": "Transformer Architecture Evolution",
+        "type": "generated",
+        "full_text": "## Overview\nTechnical examination of decoder-only transformer scaling laws and attention.",
+        "sections": [
+            {
+                "title": "Methodology",
+                "content": "Multi-stage synthesis across whitepapers evaluating decoder-only transformer attention.",
+            }
+        ],
+    }
+    result = svc._deterministic_fallback_comparison(rep_a, rep_b)
+    dim_ids = [d["dimension_id"] for d in result["dimensions"]]
+    assert dim_ids == [
+        "overview_scope",
+        "key_similarities",
+        "key_differences",
+        "evidence_depth",
+        "bottom_line",
+    ]
+    serialized = json.dumps(result)
+    assert "--- Page 1 ---" not in serialized
+    assert "Not specified in Report A" not in serialized
+

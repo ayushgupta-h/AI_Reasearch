@@ -149,8 +149,8 @@ class TestDependencies:
         assert "llm_provider.groq" in names
         # Provider statuses are present and order matches the canonical list.
         assert [p.provider.value for p in rep.providers] == [
-            "groq",
             "gemini",
+            "groq",
             "mistral",
             "huggingface",
         ]
@@ -184,7 +184,8 @@ class TestProviderProbing:
             _settings(groq_api_key="sk-test"), probe=probe, clock=clock, ttl=30.0
         )
         first = hs.provider_statuses(probe=True)
-        assert first[0].available is True
+        groq_first = next(s for s in first if s.provider.value == "groq")
+        assert groq_first.available is True
         assert calls == ["groq"]
 
         # Within TTL: no second probe.

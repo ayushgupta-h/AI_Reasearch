@@ -203,8 +203,9 @@ class SessionManager:
     @contextmanager
     def _connect(self) -> Generator[sqlite3.Connection, None, None]:
         """Context manager yielding a SQLite connection with auto-commit."""
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000")
         try:
             yield conn
             conn.commit()
@@ -228,7 +229,7 @@ class SessionManager:
         """
         session_id = str(final_state.get("session_id") or "").strip() or str(uuid.uuid4())
         req_data = final_state.get("research_request") or {}
-        topic = final_state.get("topic") or req_data.get("refined_query") or "Research Investigation"
+        topic = req_data.get("refined_query") or final_state.get("topic") or "Research Investigation"
 
         # Extract citation stats from logs if not directly in state
         citations_verified = int(final_state.get("citations_verified", 0))
@@ -334,7 +335,7 @@ class SessionManager:
 
     def _format_single_session(self, rec: Dict[str, Any], user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         rec_uid = rec.get("user_id")
-        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("6fd3377b-a99e-4311-b5b2-36124e3b7038", "test-user", "anonymous"):
+        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("test-user", "anonymous"):
             return None
 
         # Parse sources, claims, and contradictions JSON
@@ -413,21 +414,22 @@ class SessionManager:
         return self._format_session_rows([dict(r) for r in rows])
 
     def get_session(self, session_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-        """Return a single session record by its full UUID, reading from PostgreSQL primary first."""
+        """Return a single session record by its full UUID."""
         sid = str(session_id or "").strip()
         if not sid:
             return None
 
-        # 1. Query PostgreSQL primary first
+        # 1. Check PostgreSQL primary when configured
         try:
-            from app.infrastructure.postgres_bridge import get_session_by_id
-            pg_rec = get_session_by_id(sid, user_id=user_id)
-            if pg_rec:
-                return self._format_single_session(dict(pg_rec), user_id=user_id)
+            from app.infrastructure.postgres_bridge import _get_engine, get_session_by_id
+            if _get_engine() is not None:
+                pg_rec = get_session_by_id(sid, user_id=user_id)
+                if pg_rec:
+                    return self._format_single_session(dict(pg_rec), user_id=user_id)
         except Exception:
             pass
 
-        # 2. Fall back to SQLite
+        # 2. Check local SQLite
         with self._connect() as conn:
             row = conn.execute(_SELECT_ONE_SQL, (sid,)).fetchone()
         if not row and user_id:
@@ -439,10 +441,19 @@ class SessionManager:
                     row = conn.execute(_SELECT_ONE_SQL, (sid,)).fetchone()
             except Exception:
                 pass
-        if not row:
-            return None
+        if row:
+            return self._format_single_session(dict(row), user_id=user_id)
 
-        return self._format_single_session(dict(row), user_id=user_id)
+        # 3. Fallback to bridge local session cache (e.g., seeded via postgres_bridge.persist_session)
+        try:
+            from app.infrastructure.postgres_bridge import get_session_by_id
+            cached_rec = get_session_by_id(sid, user_id=user_id)
+            if cached_rec:
+                return self._format_single_session(dict(cached_rec), user_id=user_id)
+        except Exception:
+            pass
+
+        return None
 
     def delete_session(self, session_id: str, user_id: Optional[str] = None) -> bool:
         """Delete a session record. Returns True if a row was deleted."""
@@ -485,7 +496,7 @@ class SessionManager:
                     ).fetchone()
                     if pg_row:
                         owner = pg_row[0]
-                        if owner == user_id or not owner or owner in ("6fd3377b-a99e-4311-b5b2-36124e3b7038", "test-user", "anonymous"):
+                        if owner == user_id or not owner or owner in ("test-user", "anonymous"):
                             if not owner or owner != user_id:
                                 try:
                                     conn.execute(
@@ -517,7 +528,7 @@ class SessionManager:
 
             legacy_check = """
             SELECT 1 FROM research_sessions
-            WHERE (user_id IS NULL OR user_id = '6fd3377b-a99e-4311-b5b2-36124e3b7038') AND (
+            WHERE user_id IS NULL AND (
                 saved_report_path LIKE ? OR
                 docx_path LIKE ? OR
                 pdf_path LIKE ?
@@ -527,7 +538,7 @@ class SessionManager:
             legacy_row = conn.execute(legacy_check, (pattern, pattern, pattern)).fetchone()
             if legacy_row:
                 conn.execute(
-                    "UPDATE research_sessions SET user_id = ? WHERE (user_id IS NULL OR user_id = '6fd3377b-a99e-4311-b5b2-36124e3b7038') AND (saved_report_path LIKE ? OR docx_path LIKE ? OR pdf_path LIKE ?)",
+                    "UPDATE research_sessions SET user_id = ? WHERE user_id IS NULL AND (saved_report_path LIKE ? OR docx_path LIKE ? OR pdf_path LIKE ?)",
                     (user_id, pattern, pattern, pattern),
                 )
                 return True

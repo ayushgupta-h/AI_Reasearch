@@ -25,7 +25,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api import api_router
 from app.config import Settings, get_settings
 from app.errors import ConfigurationError, install_exception_handlers
-from app.middleware import RequestContextMiddleware
+from app.middleware import RateLimitMiddleware, RequestContextMiddleware
 from app.observability import configure_logging, get_logger
 from app.openapi import install_contract_documentation
 from app.services.container import ServiceContainer
@@ -107,26 +107,50 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
 
     # Added first → innermost. CORS is added last so preflight requests are
     # answered before request-context work happens.
+    rate_limit_enabled = (
+        settings.rate_limit_enabled
+        if settings.rate_limit_enabled is not None
+        else settings.app_env != "test"
+    )
     application.add_middleware(RequestContextMiddleware)
+    application.add_middleware(
+        RateLimitMiddleware,
+        enabled=rate_limit_enabled,
+        redis_url=settings.redis_url,
+    )
     application.add_middleware(HttpTelemetryMiddleware)
     application.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
-        allow_origin_regex=r"^https:\/\/.*\.vercel\.app$" if settings.app_env != "test" else None,
+        allow_origin_regex=(
+            r"^https://research-ai-quest(-[a-z0-9-]+)?\.vercel\.app$"
+            if settings.app_env != "test"
+            else None
+        ),
         # Auth uses bearer tokens, never cookies; wildcard + credentials is
         # invalid per the CORS spec, so credentials stay off.
         allow_credentials=(
             settings.cors_allow_credentials and "*" not in settings.allowed_origins
         ),
-        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS", "HEAD"],
         allow_headers=[
-            "*",
+            "Authorization",
+            "Content-Type",
+            "Accept",
+            "X-Request-ID",
+            "X-Metrics-Token",
+            "Cache-Control",
+            "Last-Event-ID",
         ],
         expose_headers=[
             "X-Request-ID",
             "X-Trace-ID",
             "Content-Disposition",
             "X-Read-Only",
+            "X-RateLimit-Limit",
+            "X-RateLimit-Remaining",
+            "X-RateLimit-Reset",
+            "Retry-After",
         ],
     )
 

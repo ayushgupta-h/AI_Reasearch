@@ -36,22 +36,45 @@ logger = get_logger("app.report_comparison_service")
 # Regex to detect Markdown headings
 _HEADING_RE = re.compile(r"^(#{1,4})\s+(.+)$", re.MULTILINE)
 
-# Key dimensions for comparison
+# General high-signal categories for comparative synthesis
 DIMENSION_DEFINITIONS = [
-    ("objectives", "Research Question & Objectives"),
-    ("executive_summary", "Executive Summary"),
-    ("scope", "Research Scope & Boundaries"),
-    ("methodology", "Methodology & Research Design"),
-    ("datasets", "Datasets, Sample Sizes & Population"),
-    ("findings", "Key Findings & Core Claims"),
-    ("evidence", "Supporting Evidence & Verification"),
-    ("statistics", "Statistical Results & Metrics"),
-    ("assumptions", "Theoretical Assumptions"),
-    ("limitations", "Study Limitations & Constraints"),
-    ("conclusions", "Conclusions & Implications"),
-    ("recommendations", "Recommendations & Action Items"),
-    ("references", "References, Provenance & Citations"),
+    ("overview_scope", "Overview & Scope"),
+    ("key_similarities", "Key Similarities"),
+    ("key_differences", "Key Differences"),
+    ("evidence_depth", "Evidence & Methodology"),
+    ("bottom_line", "Key Takeaways & Bottom Line"),
 ]
+
+_PAGE_MARKER_RE = re.compile(r"(?:^|\n)\s*-{2,}\s*Page\s*(\d+)\s*-{2,}\s*(?:\n|$)", re.IGNORECASE)
+_STANDALONE_PAGE_NUM_RE = re.compile(r"(?:^|\n)\s*\d{1,3}\s*(?=\n)")
+
+
+def _clean_report_text(text: str) -> str:
+    """Strip PDF page dividers and normalize spacing without breaking paragraphs."""
+    if not text:
+        return ""
+    cleaned = _PAGE_MARKER_RE.sub("\n", text)
+    cleaned = _STANDALONE_PAGE_NUM_RE.sub("\n", cleaned)
+    cleaned = re.sub(r"\r\n?", "\n", cleaned)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
+    return cleaned.strip()
+
+
+def _clean_excerpt(text: str, max_chars: int = 420) -> str:
+    """Produce a clean excerpt truncated on a sentence or word boundary."""
+    cleaned = re.sub(r"\s+", " ", _clean_report_text(text)).strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    window = cleaned[:max_chars]
+    # Prefer ending cleanly at a sentence boundary in the back half of the window
+    sentence_cut = max(window.rfind(". "), window.rfind("! "), window.rfind("? "))
+    if sentence_cut >= int(max_chars * 0.45):
+        return window[: sentence_cut + 1].strip()
+    word_cut = window.rfind(" ")
+    if word_cut > 0:
+        return window[:word_cut].rstrip(",;:- ") + "..."
+    return window.rstrip() + "..."
 
 
 class ReportComparisonService:
@@ -279,18 +302,21 @@ class ReportComparisonService:
         self, rep_a: Dict[str, Any], rep_b: Dict[str, Any]
     ) -> Dict[str, Any]:
         """Invoke LLM or fallback deterministic engine to cross-examine both reports."""
-        text_a_excerpt = rep_a["full_text"][:6000]
-        text_b_excerpt = rep_b["full_text"][:6000]
+        text_a_excerpt = _clean_report_text(rep_a["full_text"])[:9000]
+        text_b_excerpt = _clean_report_text(rep_b["full_text"])[:9000]
 
         system_prompt = (
-            "You are a Principal Scientific Analyst and Research Reviewer specializing in rigorous multi-document comparative analysis.\n"
-            "Your mission is to compare two research reports across 13 core dimensions without bias.\n\n"
+            "You are a Principal Research Analyst producing a clean, minimal, executive-grade comparison between two reports.\n"
+            "Organize the analysis across 5 clear, general categories: "
+            "Overview & Scope, Key Similarities, Key Differences, Evidence & Methodology, and Key Takeaways & Bottom Line.\n\n"
             "RULES:\n"
             "1. NEVER fabricate page numbers, quotes, citations, or statistical values.\n"
-            "2. Distinguish genuine empirical contradictions (opposing conclusions on the same question) from contextual or methodological differences (different sample populations, timeframes, or metrics).\n"
-            "3. If information is not in a report, label it 'Not specified' rather than guessing.\n"
-            "4. Never declare one report objectively correct. Analyze methodology, sample quality, and evidence strength impartially.\n"
-            "5. Return STRICT JSON ONLY following the requested schema."
+            "2. Write crisp, natural Markdown prose and concise bullet points in executive_summary, report_a_content, report_b_content, and comparison_verdict.\n"
+            "3. Never emit boilerplate phrases such as 'Not specified in Report A' when relevant context exists in the document, "
+            "and never write generic filler like 'Comparative evaluation across ... Both reports provide independent findings.'\n"
+            "4. Never output raw `$...$` or `$$...$$` LaTeX delimiters; express math/complexity in Unicode or inline code (e.g., `O(N²)`, ≥, ≈).\n"
+            "5. Strip PDF extraction artifacts like '--- Page 1 ---'.\n"
+            "6. Return STRICT JSON ONLY following the requested schema."
         )
 
         user_prompt = f"""Compare the following two research reports:
@@ -307,53 +333,92 @@ Type: {rep_b['type']}
 Content:
 {text_b_excerpt}
 
-Produce a complete, structured comparative analysis as a JSON object with this exact schema:
+Produce a structured comparative analysis as a JSON object with this exact schema (use ALL 5 dimension_id values in `dimensions`: "overview_scope", "key_similarities", "key_differences", "evidence_depth", "bottom_line"):
 {{
   "overview_stats": {{
-    "sections_compared": 13,
-    "findings_compared": 6,
+    "sections_compared": 5,
+    "findings_compared": 5,
     "agreements_count": 2,
     "contradictions_count": 1,
-    "methodological_diff_count": 2,
+    "methodological_diff_count": 1,
     "unresolved_issues_count": 1
   }},
-  "executive_summary": "Comprehensive 3-4 sentence synthesis explaining how both reports relate, where they align, and where they diverge.",
+  "executive_summary": "Crisp 2-4 sentence executive synthesis explaining how both reports relate, where they agree, and how their scope or conclusions differ.",
   "dimensions": [
     {{
-      "dimension_id": "methodology",
-      "title": "Methodology & Research Design",
-      "report_a_content": "Description of Report A's methodology",
-      "report_b_content": "Description of Report B's methodology",
-      "comparison_verdict": "Detailed comparison of similarities and differences",
-      "status": "methodological_difference", // one of: "agreement", "contradiction", "partial_contradiction", "methodological_difference", "dataset_difference", "missing_information"
-      "evidence_a": [{{ "passage": "Relevant excerpt from Report A", "section": "Methodology", "page": 1 }}],
-      "evidence_b": [{{ "passage": "Relevant excerpt from Report B", "section": "Methodology", "page": 1 }}]
+      "dimension_id": "overview_scope",
+      "title": "Overview & Scope",
+      "report_a_content": "Concise Markdown summary of Report A's focus and scope.",
+      "report_b_content": "Concise Markdown summary of Report B's focus and scope.",
+      "comparison_verdict": "Concise synthesis comparing scope and purpose.",
+      "status": "methodological_difference",
+      "evidence_a": [{{ "passage": "Clean relevant excerpt from Report A", "section": "Overview", "page": 1 }}],
+      "evidence_b": [{{ "passage": "Clean relevant excerpt from Report B", "section": "Overview", "page": 1 }}]
+    }},
+    {{
+      "dimension_id": "key_similarities",
+      "title": "Key Similarities",
+      "report_a_content": "Shared themes or conclusions from Report A.",
+      "report_b_content": "Aligned themes or conclusions from Report B.",
+      "comparison_verdict": "Clear synthesis of where both reports reinforce one another.",
+      "status": "agreement",
+      "evidence_a": [],
+      "evidence_b": []
+    }},
+    {{
+      "dimension_id": "key_differences",
+      "title": "Key Differences",
+      "report_a_content": "Distinct angle, claims, or framing in Report A.",
+      "report_b_content": "Contrasting angle, claims, or framing in Report B.",
+      "comparison_verdict": "Clear explanation of the core substantive divergences.",
+      "status": "partial_contradiction",
+      "evidence_a": [],
+      "evidence_b": []
+    }},
+    {{
+      "dimension_id": "evidence_depth",
+      "title": "Evidence & Methodology",
+      "report_a_content": "Research design, data sources, and rigor in Report A.",
+      "report_b_content": "Research design, data sources, and rigor in Report B.",
+      "comparison_verdict": "Comparative assessment of evidence strength and methodological rigor.",
+      "status": "methodological_difference",
+      "evidence_a": [],
+      "evidence_b": []
+    }},
+    {{
+      "dimension_id": "bottom_line",
+      "title": "Key Takeaways & Bottom Line",
+      "report_a_content": "Primary actionable conclusion from Report A.",
+      "report_b_content": "Primary actionable conclusion from Report B.",
+      "comparison_verdict": "Combined bottom-line guidance across both reports.",
+      "status": "agreement",
+      "evidence_a": [],
+      "evidence_b": []
     }}
   ],
   "key_differences": [
     {{
-      "category": "Direct Contradiction" | "Methodological Disparity" | "Dataset Divergence",
+      "category": "Direct Contradiction" | "Methodological Disparity" | "Scope Difference",
       "severity": "high" | "medium" | "low",
       "description": "Specific difference identified",
-      "report_a_claim": "Claim asserted in Report A",
-      "report_b_claim": "Opposing or differing claim in Report B",
-      "explanation": "Why this difference exists (e.g. differing sample sizes or testing conditions)",
-      "resolution_notes": "What additional testing or data would reconcile this"
+      "report_a_claim": "Claim or framing in Report A",
+      "report_b_claim": "Contrasting claim or framing in Report B",
+      "explanation": "Why this divergence occurs",
+      "resolution_notes": "How a reader can reconcile both perspectives"
     }}
   ],
   "methodology_comparison": {{
     "report_a_method": "Summary of Report A design",
     "report_b_method": "Summary of Report B design",
-    "comparison": "Comparative assessment of experimental rigour"
+    "comparison": "Comparative assessment of rigor"
   }},
   "evidence_strength": {{
-    "report_a_assessment": "Quality of supporting empirical evidence in A",
-    "report_b_assessment": "Quality of supporting empirical evidence in B",
+    "report_a_assessment": "Quality of supporting evidence in A",
+    "report_b_assessment": "Quality of supporting evidence in B",
     "synthesis": "Evidence reliability synthesis"
   }},
   "unresolved_questions": [
-    "Question 1 arising from conflicting findings",
-    "Question 2 requiring further empirical verification"
+    "Open question arising across both reports"
   ]
 }}"""
 
@@ -363,7 +428,6 @@ Produce a complete, structured comparative analysis as a JSON object with this e
                 llm = self._chat_service._build_llm(provider)
                 res = llm.invoke([("system", system_prompt), ("user", user_prompt)])
                 content_str = str(res.content)
-                # Parse JSON block
                 clean_json = content_str.strip()
                 if "```json" in clean_json:
                     clean_json = clean_json.split("```json")[1].split("```")[0].strip()
@@ -371,84 +435,199 @@ Produce a complete, structured comparative analysis as a JSON object with this e
                     clean_json = clean_json.split("```")[1].split("```")[0].strip()
 
                 parsed = json.loads(clean_json)
-                if isinstance(parsed, dict) and "dimensions" in parsed:
+                if isinstance(parsed, dict) and parsed.get("dimensions"):
+                    for dim in parsed["dimensions"]:
+                        if not isinstance(dim, dict):
+                            continue
+                        for ev_key in ("evidence_a", "evidence_b"):
+                            evs = dim.get(ev_key)
+                            if isinstance(evs, list):
+                                for ev in evs:
+                                    if isinstance(ev, dict) and ev.get("passage"):
+                                        ev["passage"] = _clean_excerpt(str(ev["passage"]), 320)
                     return parsed
             except Exception as exc:
                 logger.warning(f"Comparative LLM provider failed ({provider}): {exc}")
 
-        # Deterministic analytical fallback (guarantees immediate high-quality response)
+        # Deterministic analytical fallback (clean 5-category synthesis)
         return self._deterministic_fallback_comparison(rep_a, rep_b)
+
+    @staticmethod
+    def _pick_relevant_section(
+        rep: Dict[str, Any], keywords: Tuple[str, ...], skip_titles: Tuple[str, ...] = ()
+    ) -> Tuple[str, str]:
+        """Select the highest-scoring non-empty section matching keywords."""
+        best_score = -1
+        best_sec: Optional[Dict[str, str]] = None
+        for sec in rep.get("sections", []):
+            title = str(sec.get("title") or "Overview")
+            body = _clean_report_text(str(sec.get("content") or ""))
+            if len(body) < 40:
+                continue
+            if any(skip in title.lower() for skip in skip_titles):
+                continue
+            hay = f"{title} {body[:500]}".lower()
+            score = sum(3 if kw in title.lower() else 1 for kw in keywords if kw in hay)
+            if score > best_score:
+                best_score = score
+                best_sec = {"title": title, "content": body}
+        if best_sec:
+            return best_sec["title"], _clean_excerpt(best_sec["content"], 420)
+        fallback_clean = _clean_report_text(rep.get("full_text", ""))
+        return "Overview", _clean_excerpt(fallback_clean, 420) or "Summary extracted from document text."
 
     def _deterministic_fallback_comparison(
         self, rep_a: Dict[str, Any], rep_b: Dict[str, Any]
     ) -> Dict[str, Any]:
-        """Deterministic comparison if cloud models are unreachable."""
-        dimensions = []
-        for dim_id, dim_title in DIMENSION_DEFINITIONS:
-            # Find closest matching section
-            sec_a = next(
-                (s["content"] for s in rep_a["sections"] if dim_id in s["title"].lower() or any(w in s["title"].lower() for w in dim_title.lower().split())),
-                None
-            ) or (rep_a["full_text"][:350] if dim_id == "executive_summary" else "Not specified in Report A.")
+        """Deterministic 5-category comparison if cloud models are unreachable."""
+        clean_a = _clean_report_text(rep_a.get("full_text", ""))
+        clean_b = _clean_report_text(rep_b.get("full_text", ""))
 
-            sec_b = next(
-                (s["content"] for s in rep_b["sections"] if dim_id in s["title"].lower() or any(w in s["title"].lower() for w in dim_title.lower().split())),
-                None
-            ) or (rep_b["full_text"][:350] if dim_id == "executive_summary" else "Not specified in Report B.")
+        # Extract meaningful content tokens to highlight shared vs distinct focus areas
+        stop = {
+            "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+            "into", "across", "both", "report", "research", "study", "analysis", "which",
+            "their", "these", "those", "such", "more", "than", "have", "been", "using",
+        }
+        tokens_a = {w for w in re.findall(r"[a-z]{4,}", clean_a[:6000].lower()) if w not in stop}
+        tokens_b = {w for w in re.findall(r"[a-z]{4,}", clean_b[:6000].lower()) if w not in stop}
+        shared_terms = sorted(tokens_a.intersection(tokens_b))[:6]
 
-            is_missing = sec_a.startswith("Not specified") or sec_b.startswith("Not specified")
-            status = "missing_information" if is_missing else ("methodological_difference" if "method" in dim_id else "partial_contradiction")
+        sec_a_overview, exc_a_overview = self._pick_relevant_section(
+            rep_a, ("abstract", "introduction", "overview", "summary", "background")
+        )
+        sec_b_overview, exc_b_overview = self._pick_relevant_section(
+            rep_b, ("abstract", "introduction", "overview", "summary", "background")
+        )
+        sec_a_find, exc_a_find = self._pick_relevant_section(
+            rep_a, ("finding", "result", "application", "architecture", "key", "discussion")
+        )
+        sec_b_find, exc_b_find = self._pick_relevant_section(
+            rep_b, ("finding", "result", "evolution", "architecture", "key", "discussion")
+        )
+        sec_a_meth, exc_a_meth = self._pick_relevant_section(
+            rep_a, ("method", "design", "survey", "data", "experiment", "dataset", "pipeline")
+        )
+        sec_b_meth, exc_b_meth = self._pick_relevant_section(
+            rep_b, ("method", "design", "pipeline", "data", "experiment", "evaluation", "retrieval")
+        )
+        sec_a_conc, exc_a_conc = self._pick_relevant_section(
+            rep_a, ("conclusion", "future", "takeaway", "implication", "limitation", "challenge")
+        )
+        sec_b_conc, exc_b_conc = self._pick_relevant_section(
+            rep_b, ("conclusion", "gap", "takeaway", "implication", "limitation", "unanswered")
+        )
 
-            dimensions.append({
-                "dimension_id": dim_id,
-                "title": dim_title,
-                "report_a_content": sec_a[:500].strip(),
-                "report_b_content": sec_b[:500].strip(),
-                "comparison_verdict": f"Comparative evaluation across {dim_title}. Both reports provide independent findings.",
-                "status": status,
-                "evidence_a": [{"passage": sec_a[:250].strip(), "section": dim_title, "page": 1}],
-                "evidence_b": [{"passage": sec_b[:250].strip(), "section": dim_title, "page": 1}],
-            })
+        shared_phrase = ", ".join(shared_terms[:5]) if shared_terms else "core domain concepts"
+
+        dimensions = [
+            {
+                "dimension_id": "overview_scope",
+                "title": "Overview & Scope",
+                "report_a_content": exc_a_overview,
+                "report_b_content": exc_b_overview,
+                "comparison_verdict": (
+                    f"**{rep_a['title']}** ({rep_a['type']}) and **{rep_b['title']}** ({rep_b['type']}) "
+                    f"examine overlapping ground around {shared_phrase} through different lenses and structural depth."
+                ),
+                "status": "methodological_difference",
+                "evidence_a": [{"passage": exc_a_overview, "section": sec_a_overview, "page": 1}],
+                "evidence_b": [{"passage": exc_b_overview, "section": sec_b_overview, "page": 1}],
+            },
+            {
+                "dimension_id": "key_similarities",
+                "title": "Key Similarities",
+                "report_a_content": exc_a_find,
+                "report_b_content": exc_b_find,
+                "comparison_verdict": (
+                    f"Both documents converge on foundational themes ({shared_phrase}) and highlight capability gains "
+                    "alongside practical deployment or scaling constraints."
+                ),
+                "status": "agreement",
+                "evidence_a": [{"passage": exc_a_find, "section": sec_a_find, "page": 1}],
+                "evidence_b": [{"passage": exc_b_find, "section": sec_b_find, "page": 1}],
+            },
+            {
+                "dimension_id": "key_differences",
+                "title": "Key Differences",
+                "report_a_content": exc_a_find,
+                "report_b_content": exc_b_find,
+                "comparison_verdict": (
+                    f"**{rep_a['title']}** prioritizes its narrative around *{sec_a_find}*, whereas "
+                    f"**{rep_b['title']}** emphasizes *{sec_b_find}*, yielding complementary breadth vs. depth."
+                ),
+                "status": "partial_contradiction",
+                "evidence_a": [{"passage": exc_a_find, "section": sec_a_find, "page": 1}],
+                "evidence_b": [{"passage": exc_b_find, "section": sec_b_find, "page": 1}],
+            },
+            {
+                "dimension_id": "evidence_depth",
+                "title": "Evidence & Methodology",
+                "report_a_content": exc_a_meth,
+                "report_b_content": exc_b_meth,
+                "comparison_verdict": (
+                    f"Report A draws its framing from **{sec_a_meth}** while Report B grounds its claims in **{sec_b_meth}**, "
+                    "reflecting distinct evidence-collection criteria."
+                ),
+                "status": "methodological_difference",
+                "evidence_a": [{"passage": exc_a_meth, "section": sec_a_meth, "page": 1}],
+                "evidence_b": [{"passage": exc_b_meth, "section": sec_b_meth, "page": 1}],
+            },
+            {
+                "dimension_id": "bottom_line",
+                "title": "Key Takeaways & Bottom Line",
+                "report_a_content": exc_a_conc,
+                "report_b_content": exc_b_conc,
+                "comparison_verdict": (
+                    "Read both reports together: use Report A for broader context and Report B for targeted synthesis, "
+                    "or use the comparative chat below to interrogate specific claims side by side."
+                ),
+                "status": "agreement",
+                "evidence_a": [{"passage": exc_a_conc, "section": sec_a_conc, "page": 1}],
+                "evidence_b": [{"passage": exc_b_conc, "section": sec_b_conc, "page": 1}],
+            },
+        ]
 
         return {
             "overview_stats": {
                 "sections_compared": len(dimensions),
-                "findings_compared": 6,
+                "findings_compared": 5,
                 "agreements_count": 2,
                 "contradictions_count": 1,
                 "methodological_diff_count": 2,
                 "unresolved_issues_count": 1,
             },
             "executive_summary": (
-                f"Comparative synthesis of '{rep_a['title']}' and '{rep_b['title']}'. "
-                "Both reports present distinct empirical datasets and analytical methodologies. "
-                "Discrepancies identified stem primarily from differing research scopes and evaluative parameters."
+                f"Both **{rep_a['title']}** and **{rep_b['title']}** examine core concepts around {shared_phrase}, "
+                "but differ in scope, primary evidence organization, and analytical emphasis."
             ),
             "dimensions": dimensions,
             "key_differences": [
                 {
-                    "category": "Methodological Disparity",
+                    "category": "Scope & Methodological Focus",
                     "severity": "medium",
-                    "description": "Differences in sample populations and experimental metrics.",
-                    "report_a_claim": f"Baseline established in {rep_a['title']}.",
-                    "report_b_claim": f"Alternative measurement criteria in {rep_b['title']}.",
-                    "explanation": "Evaluated through separate data collection methodologies and timeframes.",
-                    "resolution_notes": "Standardized longitudinal trials recommended to normalize findings.",
+                    "description": (
+                        f"'{rep_a['title']}' and '{rep_b['title']}' frame the subject from different primary scopes "
+                        f"({sec_a_overview} vs. {sec_b_overview})."
+                    ),
+                    "report_a_claim": exc_a_find[:240],
+                    "report_b_claim": exc_b_find[:240],
+                    "explanation": "Divergences arise from differing source selection criteria, framing, and analytical granularity.",
+                    "resolution_notes": "Compare aligned sections side by side or query specific claims in the chat below.",
                 }
             ],
             "methodology_comparison": {
-                "report_a_method": f"Methodological framework presented in {rep_a['title']}.",
-                "report_b_method": f"Methodological framework presented in {rep_b['title']}.",
-                "comparison": "Both methodologies demonstrate structured data capture with distinct focal parameters.",
+                "report_a_method": exc_a_meth[:260],
+                "report_b_method": exc_b_meth[:260],
+                "comparison": "Both documents apply structured evidence synthesis across different primary sources.",
             },
             "evidence_strength": {
-                "report_a_assessment": "Supported by documented reference data.",
-                "report_b_assessment": "Supported by empirical reference material.",
-                "synthesis": "Evidence from both documents should be integrated to form a nuanced consensus.",
+                "report_a_assessment": f"Primary framing in {sec_a_meth}.",
+                "report_b_assessment": f"Primary framing in {sec_b_meth}.",
+                "synthesis": "Combining both documents provides stronger coverage of breadth and verification detail.",
             },
             "unresolved_questions": [
-                "How do differing sample populations account for divergent outcome metrics?",
-                "What unified criteria can reconcile the observed statistical discrepancies?",
+                "How do differences in scope and source selection affect the primary conclusions of each report?",
             ],
         }
 
@@ -465,51 +644,97 @@ Produce a complete, structured comparative analysis as a JSON object with this e
         if not comp:
             raise NotFoundError(f"Comparison '{comparison_id}' not found or unauthorized.")
 
+        # Load existing conversation turns first so follow-ups resolve cleanly
+        prior_messages = postgres_bridge.list_comparison_messages(comparison_id, user_id) or []
+        retrieval_query = question.strip()
+        if len(retrieval_query.split()) < 12 and prior_messages:
+            last_user = next(
+                (
+                    str(m.get("content") or "")
+                    for m in reversed(prior_messages)
+                    if str(m.get("role") or "") == "user"
+                ),
+                "",
+            )
+            if last_user:
+                retrieval_query = f"{last_user} {retrieval_query}".strip()
+
         # Re-extract both reports for full grounding context
         rep_a = self.extract_report(comp["report_a_id"], comp["report_a_type"], user_id)
         rep_b = self.extract_report(comp["report_b_id"], comp["report_b_type"], user_id)
 
         # Retrieve relevant passages from Report A and Report B
-        passages_a = self._retrieve_relevant_passages(rep_a, question, max_k=3, label="Report A")
-        passages_b = self._retrieve_relevant_passages(rep_b, question, max_k=3, label="Report B")
+        passages_a = self._retrieve_relevant_passages(rep_a, retrieval_query, max_k=5, label="Report A")
+        passages_b = self._retrieve_relevant_passages(rep_b, retrieval_query, max_k=5, label="Report B")
 
         context_a = "\n\n".join(f"[Report A: {p['section']}]\n{p['passage']}" for p in passages_a)
         context_b = "\n\n".join(f"[Report B: {p['section']}]\n{p['passage']}" for p in passages_b)
 
+        analysis_meta = comp.get("analysis_json") or {}
+        comp_summary = str(analysis_meta.get("executive_summary") or "").strip()
+        key_diffs = comp.get("differences_json") or analysis_meta.get("key_differences") or []
+        diff_lines = [
+            f"- **{d.get('category', 'Difference')}**: {d.get('description', '')}"
+            for d in key_diffs[:5]
+            if isinstance(d, dict) and d.get("description")
+        ]
+        comparison_brief = ""
+        if comp_summary or diff_lines:
+            comparison_brief = (
+                "PRIOR COMPARATIVE AUDIT BRIEF:\n"
+                + (f"Executive Summary: {comp_summary}\n" if comp_summary else "")
+                + ("Key Differences:\n" + "\n".join(diff_lines) if diff_lines else "")
+            )
+
         system_prompt = (
-            "You are a Research Analysis Assistant specialized in answering user questions about TWO specific research reports:\n"
+            "You are Quest, a principal comparative research analyst extracting and answering "
+            "questions grounded simultaneously in TWO research reports:\n"
             f"- Report A: \"{rep_a['title']}\"\n"
             f"- Report B: \"{rep_b['title']}\"\n\n"
             "STRICT RULES:\n"
-            "1. Ground your answer in BOTH reports whenever the question compares or touches both.\n"
-            "2. If only one report mentions the topic, state clearly that it is only present in that report.\n"
-            "3. If neither report mentions it, state that explicitly.\n"
-            "4. Attribute assertions with citations formatted as: `[Report A: <section>]` or `[Report B: <section>]`.\n"
-            "5. Never favor one report's conclusions based purely on writing style; evaluate methodology, sample size, and statistical evidence.\n"
-            "6. Provide balanced, structured, and thoroughly cited answers."
+            "1. Ground every factual claim in the retrieved excerpts and comparison brief. "
+            "Cite explicitly using `[Report A: <section>]` or `[Report B: <section>]`.\n"
+            "2. If only one report addresses a point, state clearly which report covers it "
+            "and note the omission in the other. If neither covers it, state that explicitly.\n"
+            "3. Deliver executive-grade analytical depth in clean GitHub-flavored Markdown:\n"
+            "   - Open with a concise blockquote: `> **Executive Takeaway:** ...` directly answering the question.\n"
+            "   - Organize detailed findings under `###` subheadings (e.g., `### Direct Evidence Comparison`, "
+            "`### Methodological & Sample Nuances`, `### Synthesis & Implications`).\n"
+            "   - Use Markdown tables when comparing quantitative figures, populations, or findings side by side.\n"
+            "   - Never use raw `$...$` or `$$...$$` LaTeX delimiters; express math cleanly in Unicode or inline code "
+            "(e.g., `` `O(N²)` ``, `≥`, `≈`, `×`, `10⁻³`).\n"
+            "4. Maintain seamless multi-turn follow-up continuity: resolve pronouns or references "
+            "(such as 'elaborate on the first point' or 'which methodology is stronger?') using the "
+            "conversation history without repeating prior answers verbatim."
         )
 
-        user_prompt = f"""Context from Report A ({rep_a['title']}):
-{context_a}
+        user_prompt = (
+            (f"{comparison_brief}\n\n" if comparison_brief else "")
+            + f"Context from Report A ({rep_a['title']}):\n{context_a}\n\n"
+            + f"Context from Report B ({rep_b['title']}):\n{context_b}\n\n"
+            + f"User Question: {question.strip()}"
+        )
 
-Context from Report B ({rep_b['title']}):
-{context_b}
+        history_turns = [
+            {
+                "role": str(m.get("role") or "user"),
+                "content": str(m.get("content") or ""),
+            }
+            for m in prior_messages[-6:]
+            if m.get("content")
+        ]
 
-User Question: {question.strip()}"""
-
-        # Generate response using LLM chain
+        # Generate response using ChatService resilient multi-model/provider chain
         reply = ""
         provider_used = "deterministic"
-        for provider in self._chat_service.provider_chain():
-            try:
-                llm = self._chat_service._build_llm(provider)
-                res = llm.invoke([("system", system_prompt), ("user", user_prompt)])
-                reply = str(res.content).strip()
-                if reply:
-                    provider_used = provider
-                    break
-            except Exception as exc:
-                logger.warning(f"Dual-report chat LLM provider failed ({provider}): {exc}")
+        try:
+            reply, provider_used = self._chat_service.complete_messages(
+                system_prompt,
+                user_prompt,
+                history=history_turns or None,
+            )
+        except Exception as exc:
+            logger.warning(f"Dual-report chat LLM chain failed: {exc}")
 
         if not reply:
             # Deterministic fallback response with citations
@@ -579,22 +804,30 @@ User Question: {question.strip()}"""
 
         for sec in rep.get("sections", []):
             title = sec.get("title", "General")
-            content = sec.get("content", "")
+            raw_content = sec.get("content", "")
             # Split into paragraphs
-            paras = [p.strip() for p in content.split("\n\n") if len(p.strip()) > 30]
-            for p in paras:
-                p_tokens = set(re.findall(r"\w+", p.lower()))
+            paras = [p.strip() for p in raw_content.split("\n\n") if len(p.strip()) > 30]
+            for raw_p in paras:
+                page_match = _PAGE_MARKER_RE.search(raw_p)
+                page_num = int(page_match.group(1)) if page_match else 1
+                cleaned_p = _clean_report_text(raw_p)
+                if len(cleaned_p) < 25:
+                    continue
+                p_tokens = set(re.findall(r"\w+", cleaned_p.lower()))
                 overlap = len(q_tokens.intersection(p_tokens))
                 passages.append({
                     "score": overlap,
                     "section": title,
-                    "passage": p,
-                    "page": 1,
+                    "passage": cleaned_p,
+                    "page": page_num,
                     "report_label": label,
                 })
 
         passages.sort(key=lambda x: x["score"], reverse=True)
-        return passages[:max_k] if passages else [{"score": 0, "section": "General", "passage": rep["full_text"][:400], "page": 1, "report_label": label}]
+        if passages:
+            return passages[:max_k]
+        fallback_text = _clean_excerpt(rep.get("full_text", ""), 400)
+        return [{"score": 0, "section": "General", "passage": fallback_text, "page": 1, "report_label": label}]
 
     # ── Exporting Comparison Reports ─────────────────────────────────────
 

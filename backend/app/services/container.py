@@ -103,6 +103,8 @@ from app.services.source_credibility import SourceCredibilityService
 from app.services.usage_service import UsageService
 from app.services.storage_service import SecureLocalStorageService, StorageService
 from app.services.research_memory_service import ResearchMemoryService
+from app.services.notification_service import NotificationService
+from app.services.research_completeness import ResearchCompletenessEvaluator
 
 
 class ServiceContainer:
@@ -431,7 +433,7 @@ class ServiceContainer:
     @property
     def memory_service(self) -> ResearchMemoryService:
         if self._memory_service is None:
-            self._memory_service = ResearchMemoryService(self.settings)
+            self._memory_service = ResearchMemoryService(settings=self.settings)
         return self._memory_service
 
     @property

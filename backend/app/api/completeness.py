@@ -68,7 +68,7 @@ def _owner(current_user: dict) -> str:
     responses=_ERRORS,
     summary="Evaluate research completeness for a session",
 )
-async def evaluate_completeness(
+def evaluate_completeness(
     research_id: str = ResearchIdPath,
     topic: str = Body(..., description="Original research question."),
     max_additional_iterations: int = Body(
@@ -131,7 +131,7 @@ async def evaluate_completeness(
     responses=_ERRORS,
     summary="List research objectives for a session",
 )
-async def list_objectives(
+def list_objectives(
     research_id: str = ResearchIdPath,
     status: Optional[ObjectiveStatus] = Query(
         None, description="Filter by objective coverage status."
@@ -159,7 +159,7 @@ async def list_objectives(
     responses=_ERRORS,
     summary="List completeness evaluations for a session",
 )
-async def list_evaluations(
+def list_evaluations(
     research_id: str = ResearchIdPath,
     limit: int = Query(10, ge=1, le=100, description="Page size."),
     offset: int = Query(0, ge=0, description="Page offset."),
@@ -187,7 +187,7 @@ async def list_evaluations(
     responses=_ERRORS,
     summary="Get the latest completeness evaluation for a session",
 )
-async def get_latest_evaluation(
+def get_latest_evaluation(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     repo=Depends(get_completeness_repository),

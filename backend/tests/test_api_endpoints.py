@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from app.config import get_settings
 from app.factory import create_app
+from app.security.dependencies import get_current_user
 from app.services.container import (
     get_chat_service,
     get_report_service,
@@ -103,8 +104,22 @@ def api_settings(tmp_path: Path):
 
 
 @pytest.fixture
+def anonymous_client(api_settings):
+    application = create_app(api_settings)
+    application.dependency_overrides[get_session_service] = FakeSessionService
+    application.dependency_overrides[get_research_service] = FakeResearchService
+    application.dependency_overrides[get_chat_service] = FakeChatService
+    application.dependency_overrides[get_report_service] = lambda: ReportService(
+        api_settings, FakeSessionService()  # type: ignore[arg-type]
+    )
+    with TestClient(application, raise_server_exceptions=False) as test_client:
+        yield test_client
+
+
+@pytest.fixture
 def client(api_settings):
     application = create_app(api_settings)
+    application.dependency_overrides[get_current_user] = lambda: {"user_id": "test-user"}
     application.dependency_overrides[get_session_service] = FakeSessionService
     application.dependency_overrides[get_research_service] = FakeResearchService
     application.dependency_overrides[get_chat_service] = FakeChatService
@@ -128,7 +143,7 @@ class TestSystemEndpoints:
         response = client.get("/providers")
         assert response.status_code == 200
         body = response.json()
-        assert body["providers"] == ["groq", "gemini", "mistral", "huggingface"]
+        assert body["providers"] == ["gemini", "groq", "mistral", "huggingface"]
         assert body["default"] in body["providers"]
 
     def test_openapi_contract_paths(self, client: TestClient) -> None:
@@ -150,17 +165,22 @@ class TestSystemEndpoints:
 
 
 class TestAuth:
-    def test_auth_me_requires_token(self, client: TestClient) -> None:
-        response = client.get("/auth/me")
+    def test_auth_me_requires_token(self, anonymous_client: TestClient) -> None:
+        response = anonymous_client.get("/auth/me")
         assert response.status_code == 401
         assert response.json()["error_code"] == "authentication_required"
 
-    def test_delete_session_requires_token(self, client: TestClient) -> None:
-        response = client.delete("/sessions/s1")
+    def test_delete_session_requires_token(self, anonymous_client: TestClient) -> None:
+        response = anonymous_client.delete("/sessions/s1")
         assert response.status_code == 401
 
-    def test_auth_config_shape(self, client: TestClient) -> None:
-        body = client.get("/auth/config").json()
+    def test_sessions_research_and_chat_require_token(self, anonymous_client: TestClient) -> None:
+        assert anonymous_client.get("/sessions").status_code == 401
+        assert anonymous_client.post("/research", json={"topic": "Quantum computing breakthroughs"}).status_code == 401
+        assert anonymous_client.post("/chat", json={"message": "What is Quest?"}).status_code == 401
+
+    def test_auth_config_shape(self, anonymous_client: TestClient) -> None:
+        body = anonymous_client.get("/auth/config").json()
         assert set(body) == {"supabaseUrl", "supabaseAnonKey"}
 
 
@@ -238,36 +258,30 @@ class TestReports:
         assert response.status_code == 404
         assert response.json()["error_code"] == "not_found"
 
-    def test_share_requires_authentication(self, client: TestClient, api_settings) -> None:
+    def test_share_requires_authentication(self, anonymous_client: TestClient, api_settings) -> None:
         name = self._write_report(api_settings)
-        response = client.get(f"/reports/{name}/share")
+        response = anonymous_client.get(f"/reports/{name}/share")
         assert response.status_code == 401
         assert response.json()["error_code"] == "authentication_required"
 
     def test_share_then_download_read_only(
-        self, client: TestClient, api_settings
+        self, client: TestClient, anonymous_client: TestClient, api_settings
     ) -> None:
-        from app.security.dependencies import get_current_user
-
         name = self._write_report(api_settings)
-        client.app.dependency_overrides[get_current_user] = lambda: {"user_id": "u-1"}
-        try:
-            share = client.get(f"/reports/{name}/share")
-        finally:
-            client.app.dependency_overrides.pop(get_current_user, None)
+        share = client.get(f"/reports/{name}/share")
         assert share.status_code == 200
         token = share.json()["share_token"]
 
-        download = client.get(f"/reports/{name}", params={"share": token})
+        download = anonymous_client.get(f"/reports/{name}", params={"share": token})
         assert download.status_code == 200
         assert download.headers["x-read-only"] == "true"
         assert "Demo report" in download.text
 
     def test_download_without_auth_or_share_is_401(
-        self, client: TestClient, api_settings
+        self, anonymous_client: TestClient, api_settings
     ) -> None:
         name = self._write_report(api_settings)
-        response = client.get(f"/reports/{name}")
+        response = anonymous_client.get(f"/reports/{name}")
         assert response.status_code == 401
 
     def test_markdown_export(self, client: TestClient) -> None:
@@ -321,8 +335,8 @@ class TestResponseEnvelopeAndPagination:
         body = client.get("/providers", params={"envelope": "true"}).json()
         assert body["success"] is True
         assert body["data"]["providers"] == [
-            "groq",
             "gemini",
+            "groq",
             "mistral",
             "huggingface",
         ]

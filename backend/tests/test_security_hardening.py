@@ -351,3 +351,49 @@ def test_cors_restricts_origins_and_methods(tmp_path: Path) -> None:
         },
     )
     assert disallowed_method.status_code == 400
+
+
+def test_rate_limiting_returns_429_and_retry_headers(tmp_path: Path) -> None:
+    from fastapi import FastAPI
+    from app.middleware import RateLimitMiddleware
+
+    mini = FastAPI()
+    mini.add_middleware(RateLimitMiddleware, enabled=True, general_limit=3, expensive_limit=2, window_seconds=60)
+
+    @mini.get("/items")
+    def _items():
+        return {"ok": True}
+
+    @mini.get("/health")
+    def _health():
+        return {"status": "ok"}
+
+    with TestClient(mini, raise_server_exceptions=False) as tc:
+        for i in range(3):
+            res = tc.get("/items")
+            assert res.status_code == 200
+            assert res.headers["x-ratelimit-limit"] == "3"
+            assert res.headers["x-ratelimit-remaining"] == str(2 - i)
+        blocked = tc.get("/items")
+        assert blocked.status_code == 429
+        assert blocked.json()["error_code"] == "rate_limited"
+        assert "retry-after" in blocked.headers
+        # Exempt health checks stay reachable
+        assert tc.get("/health").status_code == 200
+
+
+def test_metrics_requires_auth_or_token_outside_test_env(tmp_path: Path) -> None:
+    settings = dataclasses.replace(
+        get_settings(),
+        app_env="production",
+        metrics_token="scrape-secret-123",
+        rate_limit_enabled=False,
+        reports_dir=tmp_path / "reports",
+        exports_dir=tmp_path / "reports" / "exports",
+        sessions_db_path=tmp_path / "sessions.db",
+        log_file=None,
+    )
+    with TestClient(create_app(settings), raise_server_exceptions=False) as tc:
+        assert tc.get("/metrics").status_code == 401
+        ok = tc.get("/metrics", headers={"X-Metrics-Token": "scrape-secret-123"})
+        assert ok.status_code == 200

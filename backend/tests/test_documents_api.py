@@ -113,6 +113,9 @@ def _build_client(settings, storage, user_state) -> TestClient:
         history,
         max_bytes=settings.max_document_bytes,
     )
+    # Keep upload-phase tests deterministic by preventing the background
+    # auto-indexing thread from mutating processing_status to 'indexed'.
+    service.process_document = lambda *args, **kwargs: None  # type: ignore[method-assign]
 
     application = create_app(settings)
     application.dependency_overrides[get_current_user] = lambda: dict(user_state)

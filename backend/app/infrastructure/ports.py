@@ -278,6 +278,8 @@ class ResearchExecutionRequest:
     project_id: Optional[str] = None
     # Pause after intake so a human can approve the proposed plan.
     require_plan_approval: bool = False
+    # Depth mode controlling source budget: simple | medium | deep.
+    research_mode: str = "simple"
 
 
 @runtime_checkable

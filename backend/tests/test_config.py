@@ -28,7 +28,7 @@ class TestSettingsParsing:
     def test_defaults(self) -> None:
         settings = Settings.from_env(env=make_env())
         assert settings.app_env == "development"
-        assert settings.default_provider == "groq"
+        assert settings.default_provider == "gemini"
         assert settings.max_revisions == 2
         assert settings.approval_threshold == 8
         assert settings.supabase_url == "https://example.supabase.co"
@@ -44,7 +44,7 @@ class TestSettingsParsing:
             )
         )
         assert settings.app_env == "development"
-        assert settings.default_provider == "groq"
+        assert settings.default_provider == "gemini"
         assert settings.log_format == "console"
         assert settings.log_level == "INFO"
 

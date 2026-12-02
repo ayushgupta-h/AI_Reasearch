@@ -51,7 +51,7 @@ def _owner(current_user: dict) -> str:
     responses=_ERRORS,
     summary="Aggregated usage & cost for the current user",
 )
-async def get_usage_summary(
+def get_usage_summary(
     current_user: dict = Depends(get_current_user),
     service: UsageService = Depends(get_usage_service),
 ) -> UsageSummaryResponse:
@@ -65,7 +65,7 @@ async def get_usage_summary(
     responses=_ERRORS,
     summary="Usage & cost for one research session",
 )
-async def get_research_usage(
+def get_research_usage(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: UsageService = Depends(get_usage_service),
@@ -80,7 +80,7 @@ async def get_research_usage(
     responses=_ERRORS,
     summary="Usage & cost aggregated by provider",
 )
-async def get_providers_usage(
+def get_providers_usage(
     current_user: dict = Depends(get_current_user),
     service: UsageService = Depends(get_usage_service),
 ) -> ProvidersUsageResponse:
@@ -94,7 +94,7 @@ async def get_providers_usage(
     responses=_ERRORS,
     summary="Usage & cost aggregated by model",
 )
-async def get_models_usage(
+def get_models_usage(
     current_user: dict = Depends(get_current_user),
     service: UsageService = Depends(get_usage_service),
 ) -> ModelsUsageResponse:

@@ -40,7 +40,7 @@ def _owner(current_user: dict) -> str:
     },
     summary="Generate an evidence-grounded research report",
 )
-async def generate_report(
+def generate_report(
     research_id: str = Path(
         ...,
         description="Research session ID.",

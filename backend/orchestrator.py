@@ -38,12 +38,16 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TimeElapsedColumn
 
+from urllib.parse import urlparse
+
 from langgraph.graph import StateGraph, START, END
 from langgraph.errors import NodeInterrupt
 
+from app.config import get_settings, resolve_research_mode
 from app.orchestration.instrumentation import instrument_node
 from app.observability import get_logger
 from app.schemas.enums import ClaimStatus
+from app.services.crawl4ai_scraper import Crawl4AIScraperService
 
 from agent import (
     get_llm,
@@ -111,6 +115,7 @@ class ResearchState(TypedDict):
     max_revisions: int
     approval_threshold: int
     output_dir: str
+    research_mode: str
 
     # Agent 1: Strategist / Intake
     research_request: Optional[Dict[str, Any]]
@@ -124,6 +129,8 @@ class ResearchState(TypedDict):
 
     # Agent 3: Reader Agent
     scraped_content: str
+    scraped_pages: List[Dict[str, Any]]
+    scraping_stats: Dict[str, Any]
 
     # Agent 4: Analyst Agent
     analysis: str
@@ -593,12 +600,37 @@ class MultiAgentOrchestrator:
         if not suggested_sources:
             suggested_sources = ["academic", "web", "news"]
 
+        mode_spec = resolve_research_mode(state.get("research_mode"))
+        topic_base = (req_data.get("refined_query") or state.get("topic") or "research").strip()
+        if mode_spec.name == "deep" and len(sub_queries) < 6:
+            extra_angles = [
+                f"{topic_base} empirical studies data",
+                f"{topic_base} recent developments 2025 2026",
+                f"{topic_base} industry statistics benchmarks",
+                f"{topic_base} technical architecture limitations",
+                f"{topic_base} peer reviewed research findings",
+                f"{topic_base} comparative analysis evidence",
+            ]
+            seen_sq = {q.lower() for q in sub_queries}
+            for angle in extra_angles:
+                if angle.lower() not in seen_sq:
+                    sub_queries.append(angle)
+                    seen_sq.add(angle.lower())
+                if len(sub_queries) >= 8:
+                    break
+
         console.print(Panel(
             f"[bold white]🌐 AGENT 2: MULTI-SOURCE SEARCH ENGINE[/bold white]\n"
-            f"[dim]Dispatching {len(sub_queries)} sub-queries concurrently across academic, web & technical sources...[/dim]",
+            f"[dim]Mode: {mode_spec.name.upper()} ({mode_spec.min_sources}–{mode_spec.max_sources} sources) · "
+            f"Dispatching {len(sub_queries)} sub-queries concurrently...[/dim]",
             title="[cyan]Information Retrieval Phase (Async Parallel)[/cyan]",
             style="bold blue"
         ))
+
+        settings = get_settings()
+        max_per_src = mode_spec.max_results_per_source
+        max_urls = mode_spec.max_sources
+        max_total_results = mode_spec.max_total_search_results
 
         orchestrator = SearchOrchestrator()
         orchestrator.display_source_status()
@@ -609,7 +641,8 @@ class MultiAgentOrchestrator:
                 orchestrator.async_search_all(
                     queries=sub_queries,
                     source_types=suggested_sources,
-                    max_results_per_source=3,
+                    max_results_per_source=max_per_src,
+                    max_total_results=max_total_results,
                 )
             )
         except RuntimeError:
@@ -623,7 +656,8 @@ class MultiAgentOrchestrator:
                     orchestrator.async_search_all(
                         queries=sub_queries,
                         source_types=suggested_sources,
-                        max_results_per_source=3,
+                        max_results_per_source=max_per_src,
+                        max_total_results=max_total_results,
                     )
                 )
             except ImportError:
@@ -635,7 +669,7 @@ class MultiAgentOrchestrator:
                     results = orchestrator.search(
                         query=sub_q,
                         source_types=suggested_sources,
-                        max_results_per_source=3,
+                        max_results_per_source=max_per_src,
                     )
                     all_results.extend(results)
                 # Deduplicate
@@ -649,7 +683,7 @@ class MultiAgentOrchestrator:
                         unique_results.append(r)
 
         orchestrator.display_search_summary(unique_results)
-        top_urls = orchestrator.get_all_urls(unique_results)[:10]
+        top_urls = orchestrator.get_all_urls(unique_results)[:max_urls]
 
         refined_query = req_data.get("refined_query", state["topic"])
         credibility_evaluations: List[Any] = []
@@ -708,71 +742,108 @@ class MultiAgentOrchestrator:
         }
 
     def reader_node(self, state: ResearchState) -> Dict[str, Any]:
-        """Node 3: Reader Agent - Deeply scrapes authoritative URLs for detailed facts."""
+        """Node 3: Reader Agent - Deeply scrapes sources via Firecrawl / Crawl4AI / async fallback."""
+        settings = get_settings()
+        mode_spec = resolve_research_mode(state.get("research_mode"))
+        max_urls = mode_spec.max_sources
         top_urls = state.get("top_urls") or []
         search_results = state.get("search_results") or ""
         req_data = state.get("research_request") or {}
         refined_query = req_data.get("refined_query") or state.get("topic", "")
 
+        valid_urls = [
+            u for u in top_urls if isinstance(u, str) and u.startswith("http")
+        ][:max_urls]
+
         console.print(Panel(
-            "[bold white]📖 AGENT 3: DEEP CONTENT READER & SCRAPER[/bold white]\n"
-            f"[dim]Analyzing top {min(len(top_urls), 8)} source candidate URLs for deep extraction...[/dim]",
+            "[bold white]📖 AGENT 3: DEEP CONTENT READER & WEB SCRAPER[/bold white]\n"
+            f"[dim]Mode: {mode_spec.name.upper()} · Crawling {len(valid_urls)} source URL(s) "
+            f"(budget {mode_spec.min_sources}–{max_urls}) for deep verification...[/dim]",
             title="[cyan]Deep Page Reading Phase[/cyan]",
             style="bold blue"
         ))
 
-        if not top_urls:
+        if not valid_urls:
             console.print("  [yellow]No external URLs available for scraping. Using search snippets.[/yellow]")
             return {
                 "scraped_content": "No additional scraped content. Relying on primary search snippets.",
+                "scraped_pages": [],
+                "scraping_stats": {
+                    "attempted": 0,
+                    "succeeded": 0,
+                    "failed": 0,
+                    "engine": "none",
+                    "elapsed_seconds": 0.0,
+                    "research_mode": mode_spec.name,
+                },
                 "status": "reader_completed",
             }
 
         extracted = ""
+        scraped_pages: List[Dict[str, Any]] = []
+        scraping_stats: Dict[str, Any] = {
+            "attempted": len(valid_urls),
+            "succeeded": 0,
+            "failed": len(valid_urls),
+            "engine": "none",
+            "elapsed_seconds": 0.0,
+            "research_mode": mode_spec.name,
+        }
+
         try:
-            import concurrent.futures
-            import requests
-            from bs4 import BeautifulSoup
+            scraper = Crawl4AIScraperService(settings)
+            batch = scraper.scrape_urls_sync(valid_urls, max_urls=max_urls)
+            scraping_stats = {
+                "attempted": batch.attempted,
+                "succeeded": batch.succeeded,
+                "failed": batch.failed,
+                "engine": batch.engine,
+                "elapsed_seconds": batch.elapsed_seconds,
+                "research_mode": mode_spec.name,
+            }
+            scraped_pages = [
+                {
+                    "url": p.url,
+                    "title": p.title,
+                    "content": p.content,
+                    "word_count": p.word_count,
+                    "engine": p.engine,
+                }
+                for p in batch.pages
+                if p.success and p.content
+            ]
+            self._publish("scraper.completed", scraping_stats)
 
-            # Fast parallel scraping of top candidate URLs with strict 5-second per-URL timeout
-            scraped_items: List[str] = []
-            valid_urls = [u for u in top_urls if isinstance(u, str) and u.startswith("http")][:4]
-
-            def _scrape_page(u: str) -> Optional[str]:
-                try:
-                    resp = requests.get(
-                        u,
-                        timeout=5,
-                        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
+            if scraped_pages:
+                # Build a domain-diverse digest for LLM extraction while keeping all
+                # scraped_pages intact for rag_node and claims_node.
+                digest_parts: List[str] = []
+                seen_domains: set[str] = set()
+                deferred: List[Dict[str, Any]] = []
+                for page in scraped_pages:
+                    dom = urlparse(page["url"]).netloc.lower()
+                    if dom not in seen_domains:
+                        seen_domains.add(dom)
+                        digest_parts.append(
+                            f"Source: {page['url']}\nTitle: {page['title']}\nContent:\n{page['content'][:1500]}"
+                        )
+                    else:
+                        deferred.append(page)
+                for page in deferred:
+                    digest_parts.append(
+                        f"Source: {page['url']}\nTitle: {page['title']}\nContent:\n{page['content'][:1200]}"
                     )
-                    if resp.status_code == 200:
-                        soup = BeautifulSoup(resp.text, "html.parser")
-                        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
-                            tag.decompose()
-                        body_text = soup.get_text(separator=" ", strip=True)
-                        if len(body_text) > 80:
-                            return f"Source: {u}\nContent:\n{body_text[:2200]}"
-                except Exception:
-                    pass
-                return None
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-                futures = {pool.submit(_scrape_page, u): u for u in valid_urls}
-                done_futs, _ = concurrent.futures.wait(futures.keys(), timeout=9)
-                for f in done_futs:
-                    txt = f.result()
-                    if txt:
-                        scraped_items.append(txt)
-
-            if scraped_items:
-                combined_scraped = "\n\n---\n\n".join(scraped_items)
-                console.print(f"  [cyan]Scraped {len(scraped_items)} URLs successfully in parallel.[/cyan]")
-                # Single-pass fast LLM extraction for key facts and statistics
+                combined_scraped = "\n\n---\n\n".join(digest_parts)
+                console.print(
+                    f"  [cyan]Scraped {batch.succeeded}/{batch.attempted} URLs via {batch.engine} "
+                    f"in {batch.elapsed_seconds}s.[/cyan]"
+                )
                 try:
                     prompt = (
                         f"Research topic: '{refined_query}'\n\n"
                         f"Extract key data, technical mechanisms, statistics, and factual findings from these authoritative pages:\n\n"
-                        f"{combined_scraped[:6000]}"
+                        f"{combined_scraped[:12000]}"
                     )
                     res = self.llm.invoke(prompt)
                     raw_extracted = getattr(res, "content", str(res))
@@ -784,7 +855,7 @@ class MultiAgentOrchestrator:
                     else:
                         extracted = str(raw_extracted)
                 except Exception:
-                    extracted = combined_scraped[:4000]
+                    extracted = combined_scraped[:6000]
             else:
                 console.print("  [yellow]No external pages returned readable content. Using search snippets.[/yellow]")
                 extracted = f"Primary search snippets summary: {search_results[:3000]}"
@@ -796,8 +867,13 @@ class MultiAgentOrchestrator:
 
         return {
             "scraped_content": extracted,
+            "scraped_pages": scraped_pages,
+            "scraping_stats": scraping_stats,
             "status": "reader_completed",
-            "logs": state.get("logs", []) + ["Extracted deep content from primary sources"],
+            "logs": state.get("logs", []) + [
+                f"Scraped {scraping_stats['succeeded']}/{scraping_stats['attempted']} sources "
+                f"via {scraping_stats['engine']} (mode={mode_spec.name})"
+            ],
         }
 
     def rag_node(self, state: ResearchState) -> Dict[str, Any]:
@@ -818,16 +894,20 @@ class MultiAgentOrchestrator:
 
         # ── Index all available evidence ───────────────────────────────────
         search_results_raw = state.get("search_results_raw", [])
+        scraped_pages = state.get("scraped_pages") or []
         scraped_content = state.get("scraped_content", "")
 
         indexed_search = kb.index_search_results(search_results_raw)
-        indexed_scrape = kb.index_scraped_content(scraped_content)
+        if scraped_pages:
+            indexed_scrape = kb.index_scraped_pages(scraped_pages)
+        else:
+            indexed_scrape = kb.index_scraped_content(scraped_content)
         total_indexed = indexed_search + indexed_scrape
 
         console.print(f"  [cyan]📥 Total chunks indexed: {total_indexed}[/cyan]")
 
         # ── Retrieve for every sub-query + focus area ──────────────────────
-        retrieval_queries = [refined_query] + sub_queries[:3] + focus_areas[:2]
+        retrieval_queries = [refined_query] + sub_queries[:6] + focus_areas[:3]
         retrieval_queries = list(dict.fromkeys(q for q in retrieval_queries if q))  # dedup
 
         rag_parts: List[str] = []
@@ -835,7 +915,7 @@ class MultiAgentOrchestrator:
 
         for rq in retrieval_queries:
             console.print(f"  [dim]🔍 RAG retrieve: {rq[:70]}[/dim]")
-            context_str = kb.retrieve_for_analysis(rq, k=6, max_chars=2000)
+            context_str = kb.retrieve_for_analysis(rq, k=10, max_chars=3000)
             if context_str and context_str not in seen_chunks:
                 seen_chunks.add(context_str)
                 rag_parts.append(f"Query: {rq}\n{context_str}")
@@ -1328,19 +1408,32 @@ class MultiAgentOrchestrator:
             + f"CRITIC FEEDBACK:\n{eval_data.get('verdict', 'Refine and polish')}\n"
         )
 
-        refined_report = self.refiner_chain.invoke({
-            "topic": refined_query,
-            "report": state["report"],
-            "critic_score": state.get("critic_score", 7),
-            "strengths": strengths_str or "Solid foundation",
-            "areas_for_improvement": improvements_str or "General depth",
-            "actionable_revisions": revisions_str or "Address data gaps and citation completeness",
-            "verdict": eval_data.get("verdict", "Refine and polish"),
-            "research": evidence_context,
-        })
-
-        refined_report = clean_report_markdown(refined_report)
-        console.print(Panel(f"✅ Refinement Cycle {revision_idx} completed", style="green"))
+        max_revisions = state.get("max_revisions", self.max_revisions)
+        try:
+            refined_report = self.refiner_chain.invoke({
+                "topic": refined_query,
+                "report": state["report"],
+                "critic_score": state.get("critic_score", 7),
+                "strengths": strengths_str or "Solid foundation",
+                "areas_for_improvement": improvements_str or "General depth",
+                "actionable_revisions": revisions_str or "Address data gaps and citation completeness",
+                "verdict": eval_data.get("verdict", "Refine and polish"),
+                "research": evidence_context,
+            })
+            refined_report = clean_report_markdown(refined_report)
+            console.print(Panel(f"✅ Refinement Cycle {revision_idx} completed", style="green"))
+            final_rev_count = revision_idx
+            refiner_log = f"Completed revision cycle {revision_idx}"
+        except Exception as exc:
+            # Preserve the drafted report when refinement fails (e.g., 429 quota/transient error)
+            # and fast-forward revision_count so evaluate_refiner_decision routes to exporter_node.
+            logger.warning("refiner.fallback_preserving_draft: %s", exc)
+            console.print(
+                f"  [dim yellow]⚠ Refiner skipped ({exc}); preserving drafted report for export.[/dim yellow]"
+            )
+            refined_report = state.get("report", "")
+            final_rev_count = max(revision_idx, max_revisions)
+            refiner_log = f"Refinement skipped ({type(exc).__name__}); preserving existing draft"
 
         # Save revision history
         history_entry = {
@@ -1351,10 +1444,10 @@ class MultiAgentOrchestrator:
 
         return {
             "report": refined_report,
-            "revision_count": revision_idx,
+            "revision_count": final_rev_count,
             "revision_history": state.get("revision_history", []) + [history_entry],
             "status": "refined",
-            "logs": state.get("logs", []) + [f"Completed revision cycle {revision_idx}"],
+            "logs": state.get("logs", []) + [refiner_log],
         }
 
     def exporter_node(self, state: ResearchState) -> Dict[str, Any]:
@@ -1586,8 +1679,9 @@ class MultiAgentOrchestrator:
             source_refs=search_results,
         )
 
-        # ── Step 2: Build evidence passages from search results ─────────
+        # ── Step 2: Build evidence passages from search results & scraped pages ─
         evidence_passages_raw: List[Mapping[str, Any]] = []
+        snippet_urls: set[str] = set()
         for sr in search_results:
             if not isinstance(sr, dict):
                 continue
@@ -1595,6 +1689,8 @@ class MultiAgentOrchestrator:
             url = sr.get("url", "")
             title = sr.get("title", sr.get("source_name", ""))
             if snippet:
+                if url:
+                    snippet_urls.add(url)
                 evidence_passages_raw.append({
                     "quote": snippet,
                     "url": url,
@@ -1602,6 +1698,21 @@ class MultiAgentOrchestrator:
                     "source_name": sr.get("source_name", ""),
                     "source_id": sr.get("source_id"),
                 })
+
+        for page in state.get("scraped_pages") or []:
+            if not isinstance(page, dict):
+                continue
+            page_content = str(page.get("content") or "").strip()
+            page_url = str(page.get("url") or "").strip()
+            if not page_content:
+                continue
+            # Always include full-page passage (richer than snippet) for claim verification
+            evidence_passages_raw.append({
+                "quote": page_content[:1200],
+                "url": page_url,
+                "title": str(page.get("title") or page_url or "Scraped Source"),
+                "source_name": str(page.get("engine") or "crawl4ai"),
+            })
 
         # Also add RAG context as evidence
         if rag_context:
@@ -1951,6 +2062,7 @@ class MultiAgentOrchestrator:
         session_id: Optional[str] = None,
         user_id: Optional[str] = None,
         project_id: Optional[str] = None,
+        research_mode: str = "simple",
         config: Optional[Dict[str, Any]] = None,
         resume_from: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
@@ -1999,6 +2111,7 @@ class MultiAgentOrchestrator:
                 "max_revisions": self.max_revisions,
                 "approval_threshold": self.approval_threshold,
                 "output_dir": self.output_dir,
+                "research_mode": resolve_research_mode(research_mode).name,
                 "research_request": None,
                 "search_results_raw": [],
                 "search_results": "",
@@ -2011,6 +2124,8 @@ class MultiAgentOrchestrator:
                 "retrieved_memories": [],
                 "memories_to_store": [],
                 "scraped_content": "",
+                "scraped_pages": [],
+                "scraping_stats": {},
                 "analysis": "",
                 "report": "",
                 "critic_score": 0,
@@ -2073,6 +2188,20 @@ class MultiAgentOrchestrator:
         else:
             final_state = self.graph.invoke(initial_state)
 
+        # Recover cleanly if checkpointer-backed invoke returned None.
+        if final_state is None and self.checkpointer is not None:
+            try:
+                snapshot = self.graph.get_state(runtime_config)
+                snap_values = getattr(snapshot, "values", None)
+                if isinstance(snap_values, Mapping) and snap_values:
+                    final_state = dict(snap_values)
+            except Exception:
+                logger.debug("orchestrator.snapshot_recovery_failed")
+        if final_state is None:
+            raise RuntimeError(
+                "LangGraph pipeline returned no final state (checkpoint recovery unavailable)."
+            )
+
         # LangGraph exposes static interrupts through the checkpoint's pending
         # ``next`` nodes (and, in some versions, ``__interrupt__``). The HTTP/SSE
         # caller needs an explicit paused status, not "started".
@@ -2095,6 +2224,23 @@ class MultiAgentOrchestrator:
             final_state["paused_at"] = datetime.datetime.now(
                 datetime.timezone.utc
             ).isoformat()
+        else:
+            final_state = dict(final_state)
+            # Finalization guard: if the graph stopped after writing/auditing/refining
+            # a draft without reaching exporter_node, finalize and export it now.
+            if (
+                final_state.get("status") in ("refined", "critic_completed", "written")
+                and (final_state.get("report") or final_state.get("final_report"))
+            ):
+                try:
+                    exported = self.exporter_node(final_state)
+                    if isinstance(exported, Mapping):
+                        final_state.update(exported)
+                except Exception as exc:
+                    logger.warning("orchestrator.finalize_export_fallback: %s", exc)
+                    draft = str(final_state.get("final_report") or final_state.get("report") or "")
+                    final_state["final_report"] = clean_report_markdown(draft)
+                    final_state["status"] = "completed"
         return dict(final_state)
 
     def resume_plan(

@@ -17,7 +17,7 @@ from app.schemas.responses import (
     SessionRecord,
     SessionsResponse,
 )
-from app.security.dependencies import get_current_user, get_optional_user
+from app.security.dependencies import get_current_user
 from app.services.container import get_session_service
 from app.services.session_service import SessionService
 
@@ -46,10 +46,11 @@ _ENVELOPE_NOTE = (
                     }
                 }
             },
-        }
+        },
+        401: {"model": ApiError, "description": "Authentication required."},
     },
 )
-async def list_sessions(
+def list_sessions(
     request: Request,
     envelope: bool = Query(False, description="Wrap the payload in ApiResponse."),
     limit: Optional[int] = Query(
@@ -59,12 +60,12 @@ async def list_sessions(
         description="Page size. Omit to return all sessions (legacy behaviour).",
     ),
     offset: int = Query(0, ge=0, le=1_000_000, description="Number of sessions to skip."),
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
     service: SessionService = Depends(get_session_service),
 ) -> JSONResponse:
-    """Return past research sessions. When authenticated, strictly filter by user ID."""
+    """Return past research sessions scoped to the authenticated user."""
     _ = request
-    user_id = current_user.get("user_id") if current_user else None
+    user_id = str(current_user.get("user_id") or "").strip()
     rows = service.list_sessions(user_id=user_id)
     total = len(rows)
 
@@ -107,7 +108,7 @@ async def list_sessions(
         404: {"model": ApiError, "description": "Session not found or not owned."},
     },
 )
-async def delete_session_endpoint(
+def delete_session_endpoint(
     session_id: str,
     current_user: dict = Depends(get_current_user),
     service: SessionService = Depends(get_session_service),

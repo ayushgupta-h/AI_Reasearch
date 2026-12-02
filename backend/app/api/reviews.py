@@ -64,7 +64,7 @@ def _owner(current_user: dict) -> str:
     "/reports/pending-reviews",
     summary="List all pending human review items (alias)",
 )
-async def list_pending_reviews(
+def list_pending_reviews(
     current_user: Optional[dict] = Depends(get_optional_user),
     service: ResearchReviewService = Depends(get_review_service),
     session_service: SessionService = Depends(get_session_service),
@@ -146,7 +146,7 @@ async def list_pending_reviews(
     responses=_ERRORS,
     summary="Get the proposed research plan for review",
 )
-async def get_research_plan(
+def get_research_plan(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchReviewService = Depends(get_review_service),
@@ -160,7 +160,7 @@ async def get_research_plan(
     responses=_ERRORS,
     summary="Approve, reject, or request changes to a research plan",
 )
-async def decide_research_plan(
+def decide_research_plan(
     payload: PlanReviewDecisionRequest,
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
@@ -180,7 +180,7 @@ async def decide_research_plan(
     responses=_ERRORS,
     summary="Approve a proposed research plan",
 )
-async def approve_research_plan(
+def approve_research_plan(
     research_id: str = ResearchIdPath,
     payload: Optional[PlanModificationRequest] = None,
     current_user: dict = Depends(get_current_user),
@@ -200,7 +200,7 @@ async def approve_research_plan(
     responses=_ERRORS,
     summary="Reject a proposed research plan",
 )
-async def reject_research_plan(
+def reject_research_plan(
     research_id: str = ResearchIdPath,
     payload: Optional[PlanModificationRequest] = None,
     current_user: dict = Depends(get_current_user),
@@ -223,7 +223,7 @@ async def reject_research_plan(
     responses=_ERRORS,
     summary="Request modifications to a proposed research plan",
 )
-async def request_research_plan_changes(
+def request_research_plan_changes(
     payload: PlanModificationRequest,
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
@@ -245,7 +245,7 @@ async def request_research_plan_changes(
     responses=_ERRORS,
     summary="Add a comment to a proposed research plan",
 )
-async def add_research_plan_comment(
+def add_research_plan_comment(
     payload: ReviewCommentRequest,
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
@@ -264,7 +264,7 @@ async def add_research_plan_comment(
     responses=_ERRORS,
     summary="List the audit history for a research review",
 )
-async def get_research_review_history(
+def get_research_review_history(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchReviewService = Depends(get_review_service),
@@ -281,7 +281,7 @@ async def get_research_review_history(
     responses=_ERRORS,
     summary="Get a report's current review state",
 )
-async def get_report_review(
+def get_report_review(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchReviewService = Depends(get_review_service),
@@ -295,7 +295,7 @@ async def get_report_review(
     responses=_ERRORS,
     summary="Submit a generated report for human review",
 )
-async def submit_report_for_review(
+def submit_report_for_review(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchReviewService = Depends(get_review_service),
@@ -309,7 +309,7 @@ async def submit_report_for_review(
     responses=_ERRORS,
     summary="Submit a report review decision",
 )
-async def submit_report_review(
+def submit_report_review(
     payload: ReportReviewDecisionRequest,
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
@@ -329,7 +329,7 @@ async def submit_report_review(
     responses=_ERRORS,
     summary="List the audit history for a report's research session",
 )
-async def get_report_review_history(
+def get_report_review_history(
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
     service: ResearchReviewService = Depends(get_review_service),
@@ -343,7 +343,7 @@ async def get_report_review_history(
     responses=_ERRORS,
     summary="Approve, reject, or request changes to a report",
 )
-async def decide_report_review(
+def decide_report_review(
     payload: ReportReviewDecisionRequest,
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
@@ -363,7 +363,7 @@ async def decide_report_review(
     responses=_ERRORS,
     summary="Add a correction, unsupported-claim note, or research request",
 )
-async def add_report_review_comment(
+def add_report_review_comment(
     payload: ReviewCommentRequest,
     report_id: str = ReportIdPath,
     current_user: dict = Depends(get_current_user),
@@ -384,7 +384,7 @@ async def add_report_review_comment(
     responses=_ERRORS,
     summary="Mark a report as revised after requested changes",
 )
-async def mark_report_revised(
+def mark_report_revised(
     report_id: str = ReportIdPath,
     payload: Optional[ReportRevisionRequest] = None,
     current_user: dict = Depends(get_current_user),

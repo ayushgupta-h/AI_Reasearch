@@ -7,6 +7,7 @@ import { API_BASE } from '../api/endpoints';
 export interface SSEMessage {
   id?: string;
   event: string;
+  message?: string;
   data: Record<string, unknown>;
 }
 

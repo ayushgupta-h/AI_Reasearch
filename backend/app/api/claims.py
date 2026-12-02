@@ -51,7 +51,7 @@ def _owner(current_user: dict) -> str:
     },
     summary="List verified claims for a research session",
 )
-async def list_claims(
+def list_claims(
     research_id: str = ResearchIdPath,
     status: Optional[str] = Query(
         None,
@@ -121,7 +121,7 @@ async def list_claims(
     },
     summary="Get one claim with its evidence",
 )
-async def get_claim(
+def get_claim(
     research_id: str = ResearchIdPath,
     claim_id: str = ClaimIdPath,
     current_user: dict = Depends(get_current_user),
@@ -146,7 +146,7 @@ async def get_claim(
     },
     summary="List detected contradictions for a research session",
 )
-async def list_contradictions(
+def list_contradictions(
     research_id: str = ResearchIdPath,
     current_user: Optional[dict] = Depends(get_optional_user),
     contradiction_repo=Depends(get_contradiction_repository),

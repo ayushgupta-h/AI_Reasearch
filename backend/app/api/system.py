@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
-import time
+import hmac
+from typing import Optional
 
-from fastapi import APIRouter, Depends, Query, Request
+from fastapi import APIRouter, Depends, Header, Query, Request, Security
 from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.security import HTTPAuthorizationCredentials
 from prometheus_client import CONTENT_TYPE_LATEST
 
 from app.config import PROVIDER_ORDER, get_settings
+from app.errors import AuthenticationError
 from app.observability import current_request_id
 from app.schemas.envelopes import HealthEnvelope, ProvidersEnvelope
 from app.schemas.enums import HealthState
 from app.schemas.responses import ProvidersResponse
+from app.security.dependencies import security_bearer, verify_supabase_token
 from app.services.container import get_health_service
 from app.services.health_service import HealthService
 from app.telemetry.metrics import get_metrics
@@ -95,7 +99,7 @@ async def health_live(
         503: {"description": "Core dependency unavailable; app not ready."},
     },
 )
-async def health_ready(
+def health_ready(
     health: HealthService = Depends(get_health_service),
 ) -> JSONResponse:
     status = health.readiness()
@@ -109,7 +113,7 @@ async def health_ready(
     summary="Full dependency report",
     responses={200: {"description": "Configured dependencies and provider statuses."}},
 )
-async def health_dependencies(
+def health_dependencies(
     health: HealthService = Depends(get_health_service),
 ) -> JSONResponse:
     return JSONResponse(health.dependencies().to_payload())
@@ -127,11 +131,12 @@ async def health_dependencies(
     },
 )
 async def list_providers(
+    request: Request,
     envelope: bool = _ENVELOPE_PARAM,
     health: HealthService = Depends(get_health_service),
 ) -> JSONResponse:
     """Return the supported LLM providers, the default, and non-sensitive status."""
-    settings = get_settings()
+    settings = getattr(request.app.state, "settings", None) or get_settings()
     payload = ProvidersResponse(
         providers=list(PROVIDER_ORDER),
         default=settings.default_provider,
@@ -148,13 +153,47 @@ async def list_providers(
     return JSONResponse(body)
 
 
+def require_metrics_access(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(security_bearer),
+    authorization: Optional[str] = Header(None),
+    x_metrics_token: Optional[str] = Header(None, alias="X-Metrics-Token"),
+) -> None:
+    """Protect /metrics with METRICS_TOKEN, verified JWT, or test-mode bypass."""
+    settings = getattr(request.app.state, "settings", None) or get_settings()
+    bearer_token = credentials.credentials if credentials and credentials.credentials else None
+    if not bearer_token and authorization:
+        parts = authorization.strip().split(" ", 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            bearer_token = parts[1].strip()
+        else:
+            bearer_token = authorization.strip()
+
+    configured_token = (settings.metrics_token or "").strip()
+    if configured_token:
+        provided = (x_metrics_token or bearer_token or "").strip()
+        if provided and hmac.compare_digest(provided, configured_token):
+            return
+
+    if bearer_token:
+        verify_supabase_token(bearer_token)
+        return
+
+    if settings.app_env == "test":
+        return
+
+    raise AuthenticationError("Authentication required.")
+
+
 @router.get(
     "/metrics",
     tags=["System"],
     summary="Prometheus metrics exposition",
     response_class=PlainTextResponse,
 )
-def prometheus_metrics() -> PlainTextResponse:
+async def prometheus_metrics(
+    _auth: None = Depends(require_metrics_access),
+) -> PlainTextResponse:
     """Expose Prometheus formatted metrics for scrapers."""
     return PlainTextResponse(
         content=get_metrics().export(),

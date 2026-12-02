@@ -12,6 +12,7 @@ without importing :mod:`sqlite3` itself. Both use the same database file.
 from __future__ import annotations
 
 import sqlite3
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence
@@ -42,9 +43,11 @@ class _SQLiteTransaction:
 class SQLiteDatabase:
     """Per-operation SQLite connections with consistent error translation."""
 
-    def __init__(self, path: str | Path, *, timeout: float = 5.0) -> None:
+    def __init__(self, path: str | Path, *, timeout: float = 30.0) -> None:
         self._path = Path(path)
         self._timeout = timeout
+        self._write_lock = threading.RLock()
+        self._wal_initialized = False
 
     @property
     def path(self) -> Path:
@@ -54,7 +57,7 @@ class SQLiteDatabase:
 
     def execute(self, sql: str, params: Sequence[Any] = ()) -> int:
         try:
-            with self._connection() as connection:
+            with self._write_lock, self._connection() as connection:
                 with connection:
                     return connection.execute(sql, tuple(params)).rowcount
         except sqlite3.Error as exc:
@@ -62,7 +65,7 @@ class SQLiteDatabase:
 
     def executemany(self, sql: str, rows: Sequence[Sequence[Any]]) -> int:
         try:
-            with self._connection() as connection:
+            with self._write_lock, self._connection() as connection:
                 with connection:
                     cursor = connection.executemany(sql, [tuple(row) for row in rows])
                     return cursor.rowcount
@@ -89,21 +92,22 @@ class SQLiteDatabase:
 
     @contextmanager
     def transaction(self) -> Iterator[_SQLiteTransaction]:
-        connection = self._connect()
-        try:
-            connection.execute("BEGIN")
-            transaction = _SQLiteTransaction(connection)
+        with self._write_lock:
+            connection = self._connect()
             try:
-                yield transaction
-            except BaseException:
-                connection.rollback()
-                raise
-            else:
-                connection.commit()
-        except sqlite3.Error as exc:
-            raise DatabaseError("The application database operation failed.") from exc
-        finally:
-            connection.close()
+                connection.execute("BEGIN")
+                transaction = _SQLiteTransaction(connection)
+                try:
+                    yield transaction
+                except BaseException:
+                    connection.rollback()
+                    raise
+                else:
+                    connection.commit()
+            except sqlite3.Error as exc:
+                raise DatabaseError("The application database operation failed.") from exc
+            finally:
+                connection.close()
 
     def healthcheck(self) -> bool:
         try:
@@ -116,8 +120,17 @@ class SQLiteDatabase:
     # ── Internals ─────────────────────────────────────────────────────────
 
     def _connect(self) -> sqlite3.Connection:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(str(self._path), timeout=self._timeout)
         connection.row_factory = sqlite3.Row
+        connection.execute(f"PRAGMA busy_timeout={int(self._timeout * 1000)}")
+        if not self._wal_initialized:
+            try:
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=NORMAL")
+            except sqlite3.Error:
+                pass
+            self._wal_initialized = True
         return connection
 
     @contextmanager

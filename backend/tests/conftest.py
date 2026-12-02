@@ -13,6 +13,12 @@ import types
 import pytest
 from unittest.mock import MagicMock
 
+# Isolate unit/API tests from remote production PostgreSQL in .env unless
+# RUN_INTEGRATION_TESTS=1 is explicitly set.
+if os.environ.get("RUN_INTEGRATION_TESTS") != "1":
+    os.environ.setdefault("APP_ENV", "test")
+    os.environ.setdefault("DATABASE_URL", "")
+
 
 # ─── Ensure project root is on sys.path ──────────────────────────────────────
 

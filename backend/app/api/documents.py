@@ -117,7 +117,7 @@ async def upload_document(
     responses=_ERRORS,
     summary="List the caller's documents",
 )
-async def list_documents(
+def list_documents(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0, le=1_000_000),
     project_id: Optional[UUID] = Query(None, description="Filter by project."),
@@ -164,7 +164,7 @@ async def list_documents(
     responses=_ERRORS,
     summary="Get document metadata",
 )
-async def get_document(
+def get_document(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -185,7 +185,7 @@ async def get_document(
     responses=_ERRORS,
     summary="Get document processing status",
 )
-async def get_document_status(
+def get_document_status(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -200,7 +200,7 @@ async def get_document_status(
     responses=_ERRORS,
     summary="Download a stored document",
 )
-async def download_document(
+def download_document(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -228,7 +228,7 @@ async def download_document(
     responses=_ERRORS,
     summary="Retry extraction and vector indexing for a document",
 )
-async def process_document(
+def process_document(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -244,7 +244,7 @@ async def process_document(
     responses=_ERRORS,
     summary="Delete a document and its stored bytes",
 )
-async def delete_document(
+def delete_document(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -260,7 +260,7 @@ async def delete_document(
     responses=_ERRORS,
     summary="Get structured text preview and page breakdown for a document",
 )
-async def get_document_preview(
+def get_document_preview(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     service: DocumentService = Depends(get_document_service),
@@ -273,7 +273,7 @@ async def get_document_preview(
     responses=_ERRORS,
     summary="Ask a question grounded in a single research document",
 )
-async def chat_with_document(
+def chat_with_document(
     payload: DocumentChatRequest,
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
@@ -292,7 +292,7 @@ async def chat_with_document(
     responses=_ERRORS,
     summary="Ask a question comparing multiple research documents",
 )
-async def chat_multi_document(
+def chat_multi_document(
     payload: MultiDocumentChatRequest,
     current_user: dict = Depends(get_current_user),
     chat_svc: DocumentChatService = Depends(get_document_chat_service),
@@ -310,7 +310,7 @@ async def chat_multi_document(
     responses=_ERRORS,
     summary="List chat conversations for a document",
 )
-async def list_document_conversations(
+def list_document_conversations(
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
     chat_svc: DocumentChatService = Depends(get_document_chat_service),
@@ -323,7 +323,7 @@ async def list_document_conversations(
     responses=_ERRORS,
     summary="Get conversation history and citations for a document chat",
 )
-async def get_document_conversation(
+def get_document_conversation(
     conversation_id: str,
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),
@@ -337,7 +337,7 @@ async def get_document_conversation(
     responses=_ERRORS,
     summary="Delete a document chat conversation",
 )
-async def delete_document_conversation(
+def delete_document_conversation(
     conversation_id: str,
     document_id: str = DocumentIdPath,
     current_user: dict = Depends(get_current_user),

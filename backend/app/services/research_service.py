@@ -196,12 +196,25 @@ class ResearchService:
                                 require_plan_approval=bool(
                                     getattr(request, "require_plan_approval", False)
                                 ),
+                                research_mode=str(
+                                    getattr(request, "research_mode", "simple") or "simple"
+                                ),
                             ),
                             user_id=user_id,
                         )
                     )
 
-                    status = candidate.get("status", "")
+                    status = str(candidate.get("status", "") or "")
+                    if (
+                        status in ("refined", "critic_completed", "written")
+                        and (candidate.get("final_report") or candidate.get("report"))
+                    ):
+                        candidate["final_report"] = (
+                            candidate.get("final_report") or candidate.get("report") or ""
+                        )
+                        candidate["status"] = "completed"
+                        status = "completed"
+
                     if status in (
                         "completed",
                         "cancelled",
@@ -381,21 +394,6 @@ class ResearchService:
         research_id = (request.research_id if getattr(request, "research_id", None) else None) or new_research_id()
         cancel_event = threading.Event()
 
-        # Immediately record session in SQLite so sidebar and session queries see it
-        try:
-            self._sessions.save_session(
-                {
-                    "session_id": research_id,
-                    "topic": request.topic,
-                    "status": "running",
-                    "provider": request.provider,
-                    "project_id": getattr(request, "project_id", None),
-                },
-                user_id=user_id,
-            )
-        except Exception:
-            pass
-
         logger.info(
             "research.started",
             extra={"provider": request.provider, "agent": "pipeline"},
@@ -420,7 +418,7 @@ class ResearchService:
             # Inside the try so a disconnect before the first frame still
             # cancels the worker thread instead of leaving it running.
             yield build_event(
-                "agent_start",
+                "progress",
                 "Research pipeline initialising...",
                 agent="Strategist",
                 data={

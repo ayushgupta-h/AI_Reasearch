@@ -31,6 +31,8 @@ from app.factory import create_app
 from app.security.dependencies import get_current_user
 from query_intake import QueryIntakeSystem
 
+pytestmark = [pytest.mark.integration, pytest.mark.slow]
+
 
 # ─── 120 DISTINCT TEST IDENTITIES ──────────────────────────────────────────
 

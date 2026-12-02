@@ -75,7 +75,7 @@ class TestChatFallback:
 
     def test_provider_chain_defaults_without_credentials(self) -> None:
         service = ChatService(_settings())
-        assert service.provider_chain() == ["groq"]
+        assert service.provider_chain() == ["gemini"]
 
     def test_provider_chain_orders_configured_providers(self) -> None:
         service = ChatService(_settings(GROQ_API_KEY="r", MISTRAL_API_KEY="m"))

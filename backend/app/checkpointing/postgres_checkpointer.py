@@ -26,7 +26,7 @@ import json
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Any, Iterator, Optional
+from typing import Any, Iterator, Mapping, Optional
 
 from langgraph.checkpoint.base import (
     BaseCheckpointSaver,
@@ -296,7 +296,8 @@ class PostgresCheckpointer(BaseCheckpointSaver):
         """
         thread_id = _thread_id(config)
         checkpoint_ns = _checkpoint_ns(config)
-        checkpoint_id = _checkpoint_id(config) or str(uuid.uuid4())
+        ckpt_id = checkpoint.get("id") if isinstance(checkpoint, Mapping) else None
+        checkpoint_id = str(ckpt_id or _checkpoint_id(config) or uuid.uuid4())
         owner_id = _owner_id(config)
         if not thread_id or not owner_id:
             raise ValueError(

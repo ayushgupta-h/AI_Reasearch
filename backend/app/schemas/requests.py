@@ -11,7 +11,7 @@ values that previously produced undefined behaviour.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Dict, List, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
@@ -20,6 +20,7 @@ from app.schemas.base import LongText, MediumText, Name
 from app.schemas.enums import ProjectStatus, ResearchPriority, SessionStatus
 
 ProviderName = Literal["groq", "gemini", "mistral", "huggingface"]
+ResearchMode = Literal["simple", "medium", "deep"]
 ExportFormat = Literal["pdf", "docx", "md", "txt"]
 CitationStyle = Literal["apa", "mla", "harvard"]
 
@@ -70,6 +71,11 @@ class ResearchRunRequest(BaseModel):
         False,
         description="Pause after planning and wait for an authenticated human plan decision.",
     )
+    research_mode: ResearchMode = Field(
+        default="simple",
+        validation_alias=AliasChoices("research_mode", "depth_mode", "mode"),
+        description="Research depth mode: simple (15-20 sources), medium (50-60 sources), deep (100-200 sources).",
+    )
 
     @field_validator("topic")
     @classmethod
@@ -106,6 +112,9 @@ class ChatRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     message: str = Field(..., min_length=1, max_length=2000)
+    session_id: Optional[str] = Field(None, max_length=128)
+    project_id: Optional[str] = Field(None, max_length=128)
+    history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=30)
 
     @field_validator("message")
     @classmethod

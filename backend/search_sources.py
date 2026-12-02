@@ -21,6 +21,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import re
 import os
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import xml.etree.ElementTree as ET
 import requests
 from dotenv import load_dotenv
@@ -94,7 +95,8 @@ class TavilySearch(BaseSearchSource):
 
     def search(self, query: str, max_results: int = 5) -> list[SearchResult]:
         try:
-            data = self.client.search(query=query, max_results=max_results)
+            clamped = max(1, min(int(max_results), 20))
+            data = self.client.search(query=query, max_results=clamped)
             return [
                 SearchResult(
                     title=r.get("title", "Untitled"),
@@ -440,6 +442,402 @@ class HuggingFaceSearch(BaseSearchSource):
             return []
 
 
+def _canonical_url(url: str) -> str:
+    """Normalize a URL by removing fragments, trailing slashes, and utm_* params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+        clean_qs = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not k.lower().startswith("utm_")
+        ]
+        clean_path = parsed.path.rstrip("/") or "/"
+        return urlunparse(
+            (
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                clean_path,
+                parsed.params,
+                urlencode(clean_qs),
+                "",
+            )
+        )
+    except Exception:
+        return raw
+
+
+def _reconstruct_openalex_abstract(inverted_index: Any) -> str:
+    """Reconstruct plaintext abstract from OpenAlex abstract_inverted_index."""
+    if not isinstance(inverted_index, dict) or not inverted_index:
+        return ""
+    positions: dict[int, str] = {}
+    for word, idxs in inverted_index.items():
+        if not isinstance(idxs, list):
+            continue
+        for pos in idxs:
+            if isinstance(pos, int):
+                positions[pos] = str(word)
+    if not positions:
+        return ""
+    return " ".join(positions[i] for i in sorted(positions.keys()))[:500]
+
+
+class OpenAlexSearch(BaseSearchSource):
+    """Scholarly works search via OpenAlex REST API (free, no key)."""
+
+    name = "OpenAlex"
+    source_type = "academic"
+
+    def search(self, query: str, max_results: int = 20) -> list[SearchResult]:
+        try:
+            per_page = max(1, min(int(max_results), 50))
+            resp = requests.get(
+                "https://api.openalex.org/works",
+                params={
+                    "search": query,
+                    "per-page": per_page,
+                    "mailto": "research-ai@quest.local",
+                },
+                timeout=12,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            results: list[SearchResult] = []
+            for work in data.get("results", []) or []:
+                if not isinstance(work, dict):
+                    continue
+                oa_info = work.get("open_access") or {}
+                primary_loc = work.get("primary_location") or {}
+                source_meta = primary_loc.get("source") or {}
+                url = (
+                    (oa_info.get("oa_url") if isinstance(oa_info, dict) else None)
+                    or (
+                        primary_loc.get("landing_page_url")
+                        if isinstance(primary_loc, dict)
+                        else None
+                    )
+                    or work.get("doi")
+                    or work.get("id")
+                    or ""
+                )
+                if not url:
+                    continue
+                authors = []
+                for auth in work.get("authorships", []) or []:
+                    if isinstance(auth, dict):
+                        author_obj = auth.get("author") or {}
+                        name = (
+                            author_obj.get("display_name")
+                            if isinstance(author_obj, dict)
+                            else None
+                        )
+                        if name:
+                            authors.append(str(name))
+                abstract = _reconstruct_openalex_abstract(
+                    work.get("abstract_inverted_index")
+                )
+                venue = (
+                    source_meta.get("display_name")
+                    if isinstance(source_meta, dict)
+                    else None
+                )
+                year = work.get("publication_year")
+                results.append(
+                    SearchResult(
+                        title=str(work.get("title") or "Untitled"),
+                        url=str(url),
+                        snippet=abstract or f"OpenAlex scholarly work ({venue or 'academic'})",
+                        source_name=self.name,
+                        source_type=self.source_type,
+                        publisher=venue,
+                        authors=authors[:10],
+                        publication_date=str(year) if year else None,
+                        doi=str(work.get("doi")) if work.get("doi") else None,
+                        venue=venue,
+                        peer_reviewed=True if work.get("type") == "article" else None,
+                    )
+                )
+            return results
+        except Exception as e:
+            console.print(f"    [dim red]⚠ OpenAlex search failed: {e}[/dim red]")
+            return []
+
+
+class SemanticScholarSearch(BaseSearchSource):
+    """Academic paper search via Semantic Scholar Graph API."""
+
+    name = "Semantic Scholar"
+    source_type = "academic"
+
+    def __init__(self):
+        self.api_key = os.getenv("SEMANTIC_SCHOLAR_API_KEY")
+
+    def search(self, query: str, max_results: int = 20) -> list[SearchResult]:
+        try:
+            limit = max(1, min(int(max_results), 50))
+            headers = {"x-api-key": self.api_key} if self.api_key else {}
+            resp = requests.get(
+                "https://api.semanticscholar.org/graph/v1/paper/search",
+                params={
+                    "query": query,
+                    "limit": limit,
+                    "fields": "title,url,abstract,year,authors,venue,externalIds,openAccessPdf",
+                },
+                headers=headers,
+                timeout=12,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            results: list[SearchResult] = []
+            for paper in data.get("data", []) or []:
+                if not isinstance(paper, dict):
+                    continue
+                oa_pdf = paper.get("openAccessPdf") or {}
+                url = (
+                    (oa_pdf.get("url") if isinstance(oa_pdf, dict) else None)
+                    or paper.get("url")
+                    or ""
+                )
+                if not url:
+                    continue
+                ext_ids = paper.get("externalIds") or {}
+                doi = ext_ids.get("DOI") if isinstance(ext_ids, dict) else None
+                authors = [
+                    str(a.get("name"))
+                    for a in (paper.get("authors") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ]
+                results.append(
+                    SearchResult(
+                        title=str(paper.get("title") or "Untitled"),
+                        url=str(url),
+                        snippet=str(paper.get("abstract") or "")[:500],
+                        source_name=self.name,
+                        source_type=self.source_type,
+                        authors=authors[:10],
+                        publication_date=(
+                            str(paper.get("year")) if paper.get("year") else None
+                        ),
+                        doi=str(doi) if doi else None,
+                        venue=paper.get("venue") or None,
+                    )
+                )
+            return results
+        except Exception as e:
+            console.print(
+                f"    [dim red]⚠ Semantic Scholar search failed: {e}[/dim red]"
+            )
+            return []
+
+
+class PubMedSearch(BaseSearchSource):
+    """Biomedical & life-sciences literature search via NCBI E-utilities (free)."""
+
+    name = "PubMed"
+    source_type = "academic"
+
+    def search(self, query: str, max_results: int = 20) -> list[SearchResult]:
+        try:
+            retmax = max(1, min(int(max_results), 50))
+            search_resp = requests.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi",
+                params={
+                    "db": "pubmed",
+                    "term": query,
+                    "retmax": retmax,
+                    "retmode": "json",
+                },
+                timeout=12,
+            )
+            search_resp.raise_for_status()
+            id_list = (
+                search_resp.json().get("esearchresult", {}).get("idlist", []) or []
+            )
+            if not id_list:
+                return []
+
+            summary_resp = requests.get(
+                "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esummary.fcgi",
+                params={
+                    "db": "pubmed",
+                    "id": ",".join(str(pid) for pid in id_list),
+                    "retmode": "json",
+                },
+                timeout=12,
+            )
+            summary_resp.raise_for_status()
+            summary_map = summary_resp.json().get("result", {}) or {}
+
+            results: list[SearchResult] = []
+            for pid in id_list:
+                rec = summary_map.get(str(pid))
+                if not isinstance(rec, dict):
+                    continue
+                authors = [
+                    str(a.get("name"))
+                    for a in (rec.get("authors") or [])
+                    if isinstance(a, dict) and a.get("name")
+                ]
+                journal = rec.get("fulljournalname") or rec.get("source") or "PubMed"
+                doi = None
+                for aid in rec.get("articleids", []) or []:
+                    if isinstance(aid, dict) and aid.get("idtype") == "doi":
+                        doi = aid.get("value")
+                        break
+                title = str(rec.get("title") or "Untitled").strip()
+                pubdate = rec.get("pubdate") or None
+                results.append(
+                    SearchResult(
+                        title=title,
+                        url=f"https://pubmed.ncbi.nlm.nih.gov/{pid}/",
+                        snippet=f"{title} — {journal} ({pubdate or 'n.d.'})"[:500],
+                        source_name=self.name,
+                        source_type=self.source_type,
+                        publisher=str(journal),
+                        authors=authors[:10],
+                        publication_date=str(pubdate) if pubdate else None,
+                        doi=str(doi) if doi else None,
+                        venue=str(journal),
+                        peer_reviewed=True,
+                    )
+                )
+            return results
+        except Exception as e:
+            console.print(f"    [dim red]⚠ PubMed search failed: {e}[/dim red]")
+            return []
+
+
+class CrossrefSearch(BaseSearchSource):
+    """DOI & scholarly metadata search via Crossref API (free, no key)."""
+
+    name = "Crossref"
+    source_type = "academic"
+
+    def search(self, query: str, max_results: int = 20) -> list[SearchResult]:
+        try:
+            rows = max(1, min(int(max_results), 30))
+            resp = requests.get(
+                "https://api.crossref.org/works",
+                params={"query": query, "rows": rows},
+                headers={
+                    "User-Agent": "ResearchAIQuest/1.0 (mailto:research-ai@quest.local)"
+                },
+                timeout=12,
+            )
+            resp.raise_for_status()
+            items = resp.json().get("message", {}).get("items", []) or []
+            results: list[SearchResult] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                doi = item.get("DOI") or ""
+                url = item.get("URL") or (f"https://doi.org/{doi}" if doi else "")
+                if not url:
+                    continue
+                titles = item.get("title") or []
+                title = str(titles[0]) if isinstance(titles, list) and titles else "Untitled"
+                authors = []
+                for auth in item.get("author", []) or []:
+                    if isinstance(auth, dict):
+                        full = " ".join(
+                            p
+                            for p in (auth.get("given"), auth.get("family"))
+                            if p
+                        ).strip()
+                        if full:
+                            authors.append(full)
+                issued = item.get("issued", {}).get("date-parts", [[]])
+                year = (
+                    str(issued[0][0])
+                    if isinstance(issued, list) and issued and issued[0]
+                    else None
+                )
+                container = item.get("container-title") or []
+                venue = str(container[0]) if isinstance(container, list) and container else None
+                abstract = re.sub(r"<[^>]+>", "", str(item.get("abstract") or ""))
+                results.append(
+                    SearchResult(
+                        title=title,
+                        url=str(url),
+                        snippet=(abstract or f"Crossref DOI record in {venue or 'academic literature'}")[:500],
+                        source_name=self.name,
+                        source_type=self.source_type,
+                        publisher=item.get("publisher") or venue,
+                        authors=authors[:10],
+                        publication_date=year,
+                        doi=str(doi) if doi else None,
+                        venue=venue,
+                    )
+                )
+            return results
+        except Exception as e:
+            console.print(f"    [dim red]⚠ Crossref search failed: {e}[/dim red]")
+            return []
+
+
+class FirecrawlSearch(BaseSearchSource):
+    """Web search & content discovery via Firecrawl /v1/search API."""
+
+    name = "Firecrawl Search"
+    source_type = "web"
+
+    def __init__(self):
+        self.api_key = os.getenv("FIRECRAWL_API_KEY")
+        self.base_url = (
+            os.getenv("FIRECRAWL_BASE_URL") or "https://api.firecrawl.dev"
+        ).rstrip("/")
+
+    def is_available(self) -> bool:
+        return bool(self.api_key)
+
+    def search(self, query: str, max_results: int = 20) -> list[SearchResult]:
+        if not self.api_key:
+            return []
+        try:
+            limit = max(1, min(int(max_results), 30))
+            resp = requests.post(
+                f"{self.base_url}/v1/search",
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                },
+                json={"query": query, "limit": limit},
+                timeout=15,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            items = payload.get("data", []) if isinstance(payload, dict) else []
+            results: list[SearchResult] = []
+            for item in items or []:
+                if not isinstance(item, dict):
+                    continue
+                url = str(item.get("url") or "").strip()
+                if not url:
+                    continue
+                snippet = str(
+                    item.get("description")
+                    or item.get("markdown")
+                    or item.get("snippet")
+                    or ""
+                ).strip()[:500]
+                results.append(
+                    SearchResult(
+                        title=str(item.get("title") or "Untitled"),
+                        url=url,
+                        snippet=snippet,
+                        source_name=self.name,
+                        source_type=self.source_type,
+                    )
+                )
+            return results
+        except Exception as e:
+            console.print(f"    [dim red]⚠ Firecrawl search failed: {e}[/dim red]")
+            return []
+
+
 # ─── Source → Covered Types Mapping ──────────────────────────────────────────
 #
 # Tells the orchestrator which requested source_types each source can satisfy.
@@ -447,13 +845,18 @@ class HuggingFaceSearch(BaseSearchSource):
 # activate arXiv, Wikipedia, Google Scholar, and HuggingFace Papers.
 
 SOURCE_COVERAGE: dict[str, list[str]] = {
-    "tavily":          ["news", "technical_docs", "government", "industry_reports", "blogs"],
-    "arxiv":           ["academic"],
-    "wikipedia":       ["academic", "technical_docs"],
-    "duckduckgo":      ["news", "technical_docs", "government", "industry_reports", "blogs"],
-    "huggingface":     ["academic", "technical_docs"],
-    "newsapi":         ["news"],
-    "google_scholar":  ["academic"],
+    "tavily":           ["web", "news", "technical_docs", "government", "industry_reports", "blogs"],
+    "firecrawl":        ["web", "news", "technical_docs", "government", "industry_reports", "blogs"],
+    "arxiv":            ["academic"],
+    "wikipedia":        ["academic", "technical_docs"],
+    "duckduckgo":       ["web", "news", "technical_docs", "government", "industry_reports", "blogs"],
+    "huggingface":      ["academic", "technical_docs"],
+    "newsapi":          ["news"],
+    "google_scholar":   ["academic"],
+    "openalex":         ["academic"],
+    "semantic_scholar": ["academic"],
+    "pubmed":           ["academic"],
+    "crossref":         ["academic"],
 }
 
 
@@ -473,13 +876,18 @@ class SearchOrchestrator:
 
     def __init__(self):
         self.sources: dict[str, BaseSearchSource] = {
-            "tavily":         TavilySearch(),
-            "arxiv":          ArxivSearch(),
-            "wikipedia":      WikipediaSearch(),
-            "duckduckgo":     DuckDuckGoSearch(),
-            "huggingface":    HuggingFaceSearch(),
-            "newsapi":        NewsAPISearch(),
-            "google_scholar": GoogleScholarSearch(),
+            "tavily":           TavilySearch(),
+            "firecrawl":        FirecrawlSearch(),
+            "arxiv":            ArxivSearch(),
+            "wikipedia":        WikipediaSearch(),
+            "duckduckgo":       DuckDuckGoSearch(),
+            "huggingface":      HuggingFaceSearch(),
+            "newsapi":          NewsAPISearch(),
+            "google_scholar":   GoogleScholarSearch(),
+            "openalex":         OpenAlexSearch(),
+            "semantic_scholar": SemanticScholarSearch(),
+            "pubmed":           PubMedSearch(),
+            "crossref":         CrossrefSearch(),
         }
 
     # ── Source selection ─────────────────────────────────────────
@@ -582,8 +990,9 @@ class SearchOrchestrator:
         self,
         queries: list[str],
         source_types: list[str] | None = None,
-        max_results_per_source: int = 3,
-        max_workers: int = 10,
+        max_results_per_source: int = 20,
+        max_workers: int = 16,
+        max_total_results: int = 250,
     ) -> list[SearchResult]:
         """
         Execute all (source × sub-query) pairs concurrently using asyncio.gather().
@@ -593,6 +1002,7 @@ class SearchOrchestrator:
             source_types: Restrict search to these source types (e.g. ["academic", "web"]).
             max_results_per_source: Max results each source returns per query.
             max_workers: Thread-pool workers for blocking I/O calls.
+            max_total_results: Cap on total deduplicated SearchResult items returned.
 
         Returns:
             De-duplicated list of SearchResult objects, ordered by source then query.
@@ -600,7 +1010,7 @@ class SearchOrchestrator:
         # Ensure queries is a valid non-empty list of strings
         clean_queries = [q for q in (queries or []) if q and isinstance(q, str) and q.strip()]
         if not clean_queries:
-            clean_queries = ["general research"]
+            return []
 
         sources = self.select_sources(source_types)
         loop = asyncio.get_event_loop()
@@ -620,16 +1030,22 @@ class SearchOrchestrator:
             ]
             results_nested: list[list[SearchResult]] = await asyncio.gather(*tasks)
 
-        # Flatten and deduplicate by URL
+        # Flatten and deduplicate by canonical URL
         seen_urls: set[str] = set()
         all_results: list[SearchResult] = []
         for batch in results_nested:
             for r in batch:
-                if r.url and r.url not in seen_urls:
-                    seen_urls.add(r.url)
-                    all_results.append(r)
+                if r.url:
+                    canon = _canonical_url(r.url)
+                    if canon and canon not in seen_urls:
+                        seen_urls.add(canon)
+                        all_results.append(r)
                 elif not r.url and r.snippet:
                     all_results.append(r)
+                if max_total_results > 0 and len(all_results) >= max_total_results:
+                    break
+            if max_total_results > 0 and len(all_results) >= max_total_results:
+                break
 
         console.print(
             f"  [green]✓ Async search complete: {len(all_results)} unique results collected[/green]"
@@ -717,8 +1133,17 @@ class SearchOrchestrator:
 
     @staticmethod
     def get_all_urls(results: list[SearchResult]) -> list[str]:
-        """Extract all unique URLs from results (preserving order)."""
-        return list(dict.fromkeys(r.url for r in results if r.url))
+        """Extract all unique URLs from results (canonicalized, preserving order)."""
+        urls: list[str] = []
+        seen: set[str] = set()
+        for r in results:
+            if not r.url:
+                continue
+            canon = _canonical_url(r.url)
+            if canon and canon not in seen:
+                seen.add(canon)
+                urls.append(r.url)
+        return urls
 
     @staticmethod
     def get_results_by_source(

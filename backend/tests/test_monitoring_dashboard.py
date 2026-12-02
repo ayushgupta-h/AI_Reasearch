@@ -8,14 +8,23 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.factory import create_app
+from app.security.dependencies import get_current_user
 from app.services.monitoring_service import MonitoringService
 
 
 @pytest.fixture
 def client():
     app = create_app()
+    app.dependency_overrides[get_current_user] = lambda: {"user_id": "monitor-user"}
     with TestClient(app) as c:
         yield c
+
+
+def test_monitoring_requires_authentication():
+    app = create_app()
+    with TestClient(app, raise_server_exceptions=False) as anon:
+        for path in ("/monitoring/overview", "/monitoring/system", "/monitoring/infrastructure", "/monitoring/providers"):
+            assert anon.get(path).status_code == 401
 
 
 def test_monitoring_overview_endpoint(client: TestClient):
@@ -46,7 +55,7 @@ def test_monitoring_overview_endpoint(client: TestClient):
     assert "python_version" in ov
     assert "platform" in ov
 
-    # 2. Infrastructure cards check (all 6 required services)
+    # 2. Infrastructure cards check (all 7 services including Crawl4AI)
     infra = {c["id"]: c for c in data["infrastructure"]}
     assert "fastapi" in infra
     assert "postgres" in infra
@@ -54,6 +63,7 @@ def test_monitoring_overview_endpoint(client: TestClient):
     assert "celery" in infra
     assert "chromadb" in infra
     assert "storage" in infra
+    assert "crawl4ai" in infra
 
     # Confirm FastAPI is operational
     assert infra["fastapi"]["status"] == "operational"
@@ -89,6 +99,9 @@ def test_monitoring_overview_endpoint(client: TestClient):
     assert "huggingface" in sources
     assert "pubmed" in sources
     assert "semantic_scholar" in sources
+    assert "openalex" in sources
+    assert "crossref" in sources
+    assert "firecrawl" in sources
 
     # 5. Research execution checks
     rex = data["research_execution"]
@@ -131,7 +144,7 @@ def test_monitoring_sub_endpoints(client: TestClient):
 
     res_infra = client.get("/monitoring/infrastructure")
     assert res_infra.status_code == 200
-    assert len(res_infra.json()) == 6
+    assert len(res_infra.json()) == 7
 
     res_prov = client.get("/monitoring/providers")
     assert res_prov.status_code == 200
@@ -139,7 +152,7 @@ def test_monitoring_sub_endpoints(client: TestClient):
 
     res_sources = client.get("/monitoring/search-sources")
     assert res_sources.status_code == 200
-    assert len(res_sources.json()) == 9
+    assert len(res_sources.json()) == 12
 
     res_exec = client.get("/monitoring/research-executions")
     assert res_exec.status_code == 200

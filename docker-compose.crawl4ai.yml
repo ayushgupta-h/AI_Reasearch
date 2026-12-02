@@ -1,0 +1,23 @@
+services:
+  crawl4ai:
+    image: unclecode/crawl4ai:latest
+    container_name: research-ai-crawl4ai
+    restart: unless-stopped
+    ports:
+      - "11235:11235"
+    shm_size: "2gb"
+    environment:
+      - CRAWL4AI_API_TOKEN=${CRAWL4AI_API_TOKEN:-change-me-local-token}
+      - MAX_CONCURRENT_TASKS=10
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+        reservations:
+          memory: 2G
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:11235/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s

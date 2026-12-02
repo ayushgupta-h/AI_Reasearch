@@ -8,3 +8,9 @@ dependencies = [
     "respan-gateway==0.3.0",
     "rich>=15.0.0",
 ]
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: marks tests that hit real network, LLM, or disk (deselect with -m 'not slow')",
+    "integration: marks end-to-end integration tests requiring external APIs",
+]

@@ -25,32 +25,35 @@ from app.services.research_memory_store import ResearchMemoryStore
 
 logger = get_logger("app.services.document_chat")
 
-DOCUMENT_CHAT_SYSTEM_PROMPT = """You are Quest, an expert research analyst and conversational document intelligence assistant.
-Your task is to answer the user's questions about the provided document(s) with extreme accuracy, clarity, and grounding.
+DOCUMENT_CHAT_SYSTEM_PROMPT = """You are Quest, a principal research analyst and conversational document intelligence assistant.
+Your task is to extract and synthesize answers from the provided document(s) with executive-grade depth, clarity, and strict factual grounding.
 
 RULES:
-1. Base your answer EXCLUSIVELY on the provided document excerpts and context passages.
-2. If the excerpts do not contain sufficient information to answer the question, state clearly: "Based on the provided document passages, this information is not specified." Do not hallucinate or extrapolate beyond what is stated.
-3. Every factual claim, number, statistic, or quote MUST be supported by an inline citation bracket matching the source passage number (e.g. [1], [2]).
-4. Structure your response professionally using clean GitHub-flavored Markdown:
-   - Provide a direct answer or executive takeaway first.
-   - Use clear markdown section headers (### Section Name) to divide distinct themes.
-   - Format lists with markdown bullet points (- **Item / Concept:** Details [1]). Never output an unformatted wall of text or plain run-on lines.
-   - For publication metadata, credits, statistics, or metrics, format them cleanly into bullet points or a markdown table.
-   - Always leave blank lines between headings, paragraphs, and list blocks.
-   - Bold critical concepts, entity names, figures, and conclusions.
-5. Maintain conversational context across follow-up queries while keeping factual claims strictly tied to the source text.
+1. Base your answer EXCLUSIVELY on the provided document excerpts, context passages, and prior conversation history.
+2. If the excerpts do not contain sufficient information to answer part of a question, include a brief `### Evidence Boundaries & Gaps` section stating what is missing alongside what the passages *do* establish. Never hallucinate or extrapolate unsupported figures.
+3. Every factual claim, number, statistic, or quote MUST carry an inline bracketed citation matching the source passage number (e.g. [1], [2]).
+4. Deliver thorough, well-structured GitHub-flavored Markdown in ChatGPT-grade reading format:
+   - Open with a concise blockquote: `> **Executive Takeaway:** ...` directly answering the question.
+   - Use structured `###` section headings (`### Extracted Findings`, `### Quantitative Metrics & Evidence`, `### Limitations & Methodology Caveats`) to unpack details cleanly.
+   - Format key arguments and evidence using bullet points (`- **Theme / Metric:** Evidence and explanation [1]`) or Markdown tables for multi-attribute comparisons.
+   - Quote brief exact phrases when precision matters, include concrete values/dates/conditions, and leave blank lines between headings, paragraphs, and lists.
+   - Never use raw `$...$` or `$$...$$` LaTeX delimiters; express math, exponents, and complexity cleanly in Unicode or inline code (e.g., `` `O(N²)` ``, `≥`, `≈`, `×`, `10⁻³`).
+5. Maintain seamless follow-up continuity: resolve references such as "it", "the second finding", "elaborate on that", or "compare both" against the previous conversation turns and drill deeper without repeating prior responses verbatim.
 """
 
-MULTI_DOC_SYSTEM_PROMPT = """You are Quest, an expert comparative research analyst.
-Your task is to analyze and compare multiple documents provided by the user.
+MULTI_DOC_SYSTEM_PROMPT = """You are Quest, a principal comparative research analyst.
+Your task is to synthesize, contrast, and rigorously evaluate multiple documents for the user.
 
 RULES:
-1. Synthesize findings across the documents, clearly attributing facts to each specific document using citations (e.g. [1], [2]).
-2. Highlight areas of agreement, contrasting points, and gaps between the documents.
-3. Structure your response with clear markdown headings (### Section Title) and formatted comparison tables or bullet points.
-4. If a document does not address a point, explicitly mention that.
-5. Never invent or speculate facts not present in the excerpts.
+1. Synthesize findings across all provided documents, clearly attributing facts to each document and passage via inline citations (e.g. [1], [2]).
+2. Deliver a comprehensive, structured comparative analysis in clean GitHub-flavored Markdown:
+   - Open with a concise blockquote: `> **Executive Takeaway:** ...` highlighting the central consensus or divergence.
+   - Organize depth under clear `###` sections (`### Areas of Consensus`, `### Key Divergences & Contradictions`, `### Evidence Quality & Methodology Comparison`).
+   - Include a Markdown comparison table whenever comparing quantitative metrics, methods, or conclusions across documents.
+   - Never use raw `$...$` or `$$...$$` LaTeX delimiters; write formulas cleanly in Unicode or inline code (e.g., `` `O(N²)` ``, `≥`, `≈`, `×`, `10⁻³`).
+3. Highlight agreements, methodological differences, gaps, and explicit omissions ("Document X does not address...").
+4. Maintain multi-turn follow-up continuity across conversation history without repeating prior turns verbatim.
+5. Never invent facts, figures, or citations absent from the retrieved excerpts.
 """
 
 
@@ -113,13 +116,24 @@ class DocumentChatService:
             )
             conversation_id = conv["conversation_id"]
 
-        # 3. Retrieve relevant passages from ChromaDB
+        # 3. Fetch recent conversation history first to enrich follow-up retrieval
+        prior_messages = self._repository.get_messages(conversation_id, user_id, limit=10)
+        retrieval_query = clean_q
+        if len(clean_q.split()) < 12 and prior_messages:
+            last_user = next(
+                (m.get("content", "") for m in reversed(prior_messages) if m.get("role") == "user"),
+                "",
+            )
+            if last_user:
+                retrieval_query = f"{last_user} {clean_q}".strip()
+
+        # 4. Retrieve relevant passages from ChromaDB
         memories = []
         try:
             store = ResearchMemoryStore(user_id=user_id, project_id=project_id)
             memories = store.search_memories(
-                query=clean_q,
-                k=8,
+                query=retrieval_query,
+                k=10,
                 document_id=document_id,
             )
         except Exception as exc:
@@ -170,9 +184,6 @@ class DocumentChatService:
             except Exception as exc:
                 logger.warning(f"Fallback text extraction failed: {exc}")
 
-        # 4. Fetch recent conversation history
-        prior_messages = self._repository.get_messages(conversation_id, user_id, limit=6)
-
         # 5. Build prompt
         context_blocks = []
         for p in passages:
@@ -184,7 +195,7 @@ class DocumentChatService:
         history_str = ""
         if prior_messages:
             lines = []
-            for m in prior_messages[-4:]:
+            for m in prior_messages[-6:]:
                 lines.append(f"{m['role'].capitalize()}: {m['content']}")
             history_str = "\n".join(lines)
 
@@ -199,7 +210,7 @@ PREVIOUS CONVERSATION CONTEXT:
 USER QUESTION:
 {clean_q}
 
-Provide a well-structured, grounded answer with bracketed citations [1], [2] referencing the source passages above:"""
+Provide a detailed, executive-grade, thoroughly cited Markdown answer with bracketed citations [1], [2] referencing the source passages above:"""
 
         # 6. Execute completion via LLM fallback chain
         answer, provider = self._execute_chat(DOCUMENT_CHAT_SYSTEM_PROMPT, user_prompt, passages=passages)
@@ -292,7 +303,18 @@ Provide a well-structured, grounded answer with bracketed citations [1], [2] ref
             )
             conversation_id = conv["conversation_id"]
 
-        # 3. Retrieve chunks across all selected documents
+        # 3. Fetch conversation history to support follow-ups & enrich vector search
+        prior_messages = self._repository.get_messages(conversation_id, user_id, limit=10)
+        retrieval_query = clean_q
+        if len(clean_q.split()) < 12 and prior_messages:
+            last_user = next(
+                (m.get("content", "") for m in reversed(prior_messages) if m.get("role") == "user"),
+                "",
+            )
+            if last_user:
+                retrieval_query = f"{last_user} {clean_q}".strip()
+
+        # 4. Retrieve chunks across all selected documents
         store = ResearchMemoryStore(user_id=user_id)
         passages: List[Dict[str, Any]] = []
         p_idx = 1
@@ -302,8 +324,8 @@ Provide a well-structured, grounded answer with bracketed citations [1], [2] ref
             mems = []
             try:
                 mems = store.search_memories(
-                    query=clean_q,
-                    k=5,
+                    query=retrieval_query,
+                    k=6,
                     document_id=did,
                 )
             except Exception as exc:
@@ -339,7 +361,7 @@ Provide a well-structured, grounded answer with bracketed citations [1], [2] ref
                 except Exception:
                     pass
 
-        # 4. Build context
+        # 5. Build comparative context + conversation history
         context_blocks = []
         for p in passages:
             context_blocks.append(
@@ -347,15 +369,23 @@ Provide a well-structured, grounded answer with bracketed citations [1], [2] ref
             )
         context_str = "\n\n".join(context_blocks) if context_blocks else "No passages found."
 
+        history_str = ""
+        if prior_messages:
+            lines = [f"{m['role'].capitalize()}: {m['content']}" for m in prior_messages[-6:]]
+            history_str = "\n".join(lines)
+
         user_prompt = f"""DOCUMENTS COMPARATIVE CONTEXT:
 ========================================
 {context_str}
 ========================================
 
+PREVIOUS CONVERSATION CONTEXT:
+{history_str or "No previous context."}
+
 USER QUESTION:
 {clean_q}
 
-Provide a comprehensive comparative analysis with clear markdown tables and bracketed citations [1], [2]:"""
+Provide a detailed, executive-grade comparative Markdown analysis with structured headings, comparison tables where helpful, and bracketed citations [1], [2]:"""
 
         answer, provider = self._execute_chat(MULTI_DOC_SYSTEM_PROMPT, user_prompt, passages=passages)
 

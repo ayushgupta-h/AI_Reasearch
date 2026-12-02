@@ -42,6 +42,8 @@ export interface ResearchSession {
   duration_seconds?: number;
   sources_count?: number;
   claims_count?: number;
+  project_id?: string | null;
+  saved_report_path?: string;
   summary?: string;
   report_content?: string;
   sources?: any[];

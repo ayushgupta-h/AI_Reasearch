@@ -40,6 +40,7 @@ import re
 import sys
 import hashlib
 import textwrap
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -69,38 +70,55 @@ _CHUNK_OVERLAP = 100
 # ─── Embedding Model ─────────────────────────────────────────────────────────
 
 
+_EMBEDDINGS_LOCK = threading.Lock()
+_EMBEDDINGS_CACHE: Dict[str, Any] = {}
+
+
 def _get_embeddings():
     """
-    Return a LangChain-compatible embeddings object.
+    Return a cached LangChain-compatible embeddings object.
 
     Priority:
       1. GoogleGenerativeAIEmbeddings (models/gemini-embedding-001, cloud API, 0MB RAM, fast)
       2. HuggingFaceEmbeddings (sentence-transformers/all-MiniLM-L6-v2, local fallback)
       3. FakeEmbeddings (zero-dep fallback, random vectors — for CI / testing)
     """
-    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if gemini_key:
-        try:
-            from langchain_google_genai import GoogleGenerativeAIEmbeddings  # type: ignore
-            return GoogleGenerativeAIEmbeddings(
-                model="models/gemini-embedding-001",
-                google_api_key=gemini_key,
-            )
-        except Exception as e:
-            console.print(f"  [yellow]⚠ Gemini embeddings failed ({e}). Falling back to HuggingFace/Fake...[/yellow]")
+    gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
+    if gemini_key in _EMBEDDINGS_CACHE:
+        return _EMBEDDINGS_CACHE[gemini_key]
 
-    try:
-        from langchain_huggingface import HuggingFaceEmbeddings  # type: ignore
-        return HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2",
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True},
-        )
-    except Exception as e:
-        console.print(f"  [yellow]⚠ HuggingFace embeddings unavailable ({e}). Falling back to FakeEmbeddings...[/yellow]")
+    with _EMBEDDINGS_LOCK:
+        if gemini_key in _EMBEDDINGS_CACHE:
+            return _EMBEDDINGS_CACHE[gemini_key]
 
-    from langchain_core.embeddings import FakeEmbeddings  # type: ignore
-    return FakeEmbeddings(size=384)
+        emb = None
+        if gemini_key:
+            try:
+                from langchain_google_genai import GoogleGenerativeAIEmbeddings  # type: ignore
+                emb = GoogleGenerativeAIEmbeddings(
+                    model="models/gemini-embedding-001",
+                    google_api_key=gemini_key,
+                )
+            except Exception as e:
+                console.print(f"  [yellow]⚠ Gemini embeddings failed ({e}). Falling back to HuggingFace/Fake...[/yellow]")
+
+        if emb is None:
+            try:
+                from langchain_huggingface import HuggingFaceEmbeddings  # type: ignore
+                emb = HuggingFaceEmbeddings(
+                    model_name="sentence-transformers/all-MiniLM-L6-v2",
+                    model_kwargs={"device": "cpu"},
+                    encode_kwargs={"normalize_embeddings": True},
+                )
+            except Exception as e:
+                console.print(f"  [yellow]⚠ HuggingFace embeddings unavailable ({e}). Falling back to FakeEmbeddings...[/yellow]")
+
+        if emb is None:
+            from langchain_core.embeddings import FakeEmbeddings  # type: ignore
+            emb = FakeEmbeddings(size=384)
+
+        _EMBEDDINGS_CACHE[gemini_key] = emb
+        return emb
 
 
 # ─── Text Chunker ─────────────────────────────────────────────────────────────
@@ -431,6 +449,45 @@ class ResearchKnowledgeBase:
         )
         console.print(
             f"  [green]✅ Indexed {count} chunks from scraped content.[/green]"
+        )
+        return count
+
+    def index_scraped_pages(self, scraped_pages: List[Dict[str, Any]]) -> int:
+        """
+        Index full scraped pages from Crawl4AIScraperService with per-page URL metadata.
+        """
+        if not scraped_pages:
+            return 0
+
+        texts: List[str] = []
+        metas: List[Dict[str, Any]] = []
+
+        for page in scraped_pages:
+            if not isinstance(page, dict):
+                continue
+            content = str(page.get("content") or "").strip()
+            if not content:
+                continue
+            url = str(page.get("url") or "").strip()
+            title = str(page.get("title") or "").strip()
+            engine = str(page.get("engine") or "crawl4ai").strip()
+            combined = f"Title: {title}\nURL: {url}\n\n{content}" if title else f"URL: {url}\n\n{content}"
+            texts.append(combined)
+            metas.append(
+                {
+                    "url": url,
+                    "title": title,
+                    "engine": engine,
+                    "type": "scraped_page",
+                }
+            )
+
+        if not texts:
+            return 0
+
+        count = self.index(texts, metas, source_label="crawl4ai")
+        console.print(
+            f"  [green]✅ Indexed {count} chunks from {len(texts)} scraped pages.[/green]"
         )
         return count
 

@@ -54,9 +54,13 @@ Thumbs.db
 desktop.ini
 .DS_Store
 
-# ── Misc buffers ──────────────────────────────
+# ── Misc buffers & agent workspace artifacts ──
 .freebuff/
 .kilo/
+.agents/
+.claude/
+.cloud-attachments/
+OJT_*.pdf
 
 # ── Node / Frontend ───────────────────────────
 node_modules/

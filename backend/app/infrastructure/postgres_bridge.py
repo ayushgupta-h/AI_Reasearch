@@ -401,7 +401,7 @@ def hydrate_sqlite_from_postgres(sqlite_conn: sqlite3.Connection, user_id: Optio
 _LOCAL_SAVED_SESSIONS: Dict[str, Dict[str, Any]] = {}
 
 def persist_session(row: Dict[str, Any]) -> None:
-    """Save or update a research session in Supabase PostgreSQL and local cache."""
+    """Save or update a research session in Supabase PostgreSQL and local fallback cache."""
     sid = str(row.get("session_id") or "").strip()
     if sid:
         _LOCAL_SAVED_SESSIONS[sid] = dict(row)
@@ -453,27 +453,18 @@ def persist_session(row: Dict[str, Any]) -> None:
 
 
 def get_session_by_id(session_id: str, user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    """Retrieve session by session_id from memory cache, PostgreSQL, or local stores."""
+    """Retrieve session by session_id from PostgreSQL, or local fallback cache."""
     sid = str(session_id or "").strip()
     if not sid:
         return None
 
-    # 1. Check local in-memory fallback dict
-    if sid in _LOCAL_SAVED_SESSIONS:
-        rec = _LOCAL_SAVED_SESSIONS[sid]
-        rec_uid = rec.get("user_id")
-        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("6fd3377b-a99e-4311-b5b2-36124e3b7038", "test-user", "anonymous"):
-            return None
-        return dict(rec)
-
-    # 2. Check PostgreSQL
     engine = _get_engine()
     if engine:
         try:
             sql = "SELECT * FROM app_sessions WHERE session_id = :sid"
             params: Dict[str, Any] = {"sid": sid}
             if user_id:
-                sql += " AND (user_id = :uid OR user_id IS NULL OR user_id = '6fd3377b-a99e-4311-b5b2-36124e3b7038')"
+                sql += " AND (user_id = :uid OR user_id IS NULL)"
                 params["uid"] = user_id
             with engine.connect() as conn:
                 row = conn.execute(text(sql), params).mappings().first()
@@ -481,6 +472,13 @@ def get_session_by_id(session_id: str, user_id: Optional[str] = None) -> Optiona
                     return dict(row)
         except Exception as exc:
             logger.warning(f"Failed to fetch session from PostgreSQL: {exc}")
+
+    if sid in _LOCAL_SAVED_SESSIONS:
+        rec = _LOCAL_SAVED_SESSIONS[sid]
+        rec_uid = rec.get("user_id")
+        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("test-user", "anonymous"):
+            return None
+        return dict(rec)
 
     return None
 
@@ -495,7 +493,7 @@ def get_all_sessions_from_postgres(user_id: Optional[str] = None) -> List[Dict[s
         sql = "SELECT * FROM app_sessions"
         params: Dict[str, Any] = {}
         if user_id:
-            sql += " WHERE (user_id = :uid OR user_id IS NULL OR user_id = '6fd3377b-a99e-4311-b5b2-36124e3b7038')"
+            sql += " WHERE (user_id = :uid OR user_id IS NULL)"
             params["uid"] = user_id
         sql += " ORDER BY timestamp DESC"
         with engine.connect() as conn:
@@ -598,7 +596,7 @@ def sync_sqlite_to_postgres(sqlite_conn: sqlite3.Connection, default_user_id: Op
                 with engine.begin() as conn:
                     for row_tuple in s_rows:
                         row_dict = dict(zip(col_names, row_tuple))
-                        if default_user_id and (not row_dict.get("user_id") or row_dict.get("user_id") in ("6fd3377b-a99e-4311-b5b2-36124e3b7038", "test-user", "anonymous")):
+                        if default_user_id and (not row_dict.get("user_id") or row_dict.get("user_id") in ("test-user", "anonymous")):
                             row_dict["user_id"] = default_user_id
                         conn.execute(upsert_sql, row_dict)
     except Exception as exc:
@@ -606,6 +604,9 @@ def sync_sqlite_to_postgres(sqlite_conn: sqlite3.Connection, default_user_id: Op
 
 
 def delete_session(session_id: str, user_id: Optional[str] = None) -> None:
+    cached = _LOCAL_SAVED_SESSIONS.get(session_id)
+    if cached is not None and (not user_id or cached.get("user_id") == user_id):
+        _LOCAL_SAVED_SESSIONS.pop(session_id, None)
     engine = _get_engine()
     if not engine:
         return

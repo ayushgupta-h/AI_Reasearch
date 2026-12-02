@@ -32,6 +32,9 @@ from app.errors import ConfigurationError
 
 __all__ = [
     "Settings",
+    "ResearchModeSpec",
+    "RESEARCH_MODE_SPECS",
+    "resolve_research_mode",
     "get_settings",
     "load_env",
     "BASE_DIR",
@@ -152,6 +155,68 @@ def _get_bool(env: Mapping[str, str], name: str, default: bool = False) -> bool:
     return str(raw).strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _get_float(
+    env: Mapping[str, str],
+    name: str,
+    default: float,
+    minimum: float,
+    maximum: float,
+) -> float:
+    raw = env.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(minimum, min(maximum, value))
+
+
+# ── Research depth modes ─────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class ResearchModeSpec:
+    """Source-budget specification for simple / medium / deep research modes."""
+
+    name: str
+    min_sources: int
+    max_sources: int
+    max_results_per_source: int
+    max_total_search_results: int
+
+
+RESEARCH_MODE_SPECS: dict[str, ResearchModeSpec] = {
+    "simple": ResearchModeSpec(
+        name="simple",
+        min_sources=15,
+        max_sources=20,
+        max_results_per_source=6,
+        max_total_search_results=30,
+    ),
+    "medium": ResearchModeSpec(
+        name="medium",
+        min_sources=50,
+        max_sources=60,
+        max_results_per_source=15,
+        max_total_search_results=80,
+    ),
+    "deep": ResearchModeSpec(
+        name="deep",
+        min_sources=100,
+        max_sources=200,
+        max_results_per_source=30,
+        max_total_search_results=250,
+    ),
+}
+
+
+def resolve_research_mode(mode: Optional[str] = None) -> ResearchModeSpec:
+    """Normalize a research depth mode string into a ResearchModeSpec (defaults to simple)."""
+    key = (mode or "simple").strip().lower()
+    return RESEARCH_MODE_SPECS.get(key, RESEARCH_MODE_SPECS["simple"])
+
+
 def _split_csv(raw: str) -> tuple[str, ...]:
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
@@ -209,6 +274,8 @@ class Settings:
     supabase_jwt_secret: str = field(default="", repr=False)
     supabase_jwks_endpoint: str = ""
     auth_cache_ttl_seconds: int = 60
+    metrics_token: str = field(default="", repr=False)
+    rate_limit_enabled: Optional[bool] = None
 
     # Report sharing
     share_secret: str = field(default="", repr=False)
@@ -233,6 +300,26 @@ class Settings:
     tavily_api_key: str = field(default="", repr=False)
     serp_api_key: str = field(default="", repr=False)
     news_api_key: str = field(default="", repr=False)
+    semantic_scholar_api_key: str = field(default="", repr=False)
+    search_max_results_per_source: int = 20
+
+    # Firecrawl cloud batch scraper & search
+    firecrawl_api_key: str = field(default="", repr=False)
+    firecrawl_base_url: str = "https://api.firecrawl.dev"
+    firecrawl_batch_size: int = 50
+    firecrawl_max_concurrency: int = 10
+    firecrawl_poll_interval_seconds: float = 2.0
+    firecrawl_timeout_seconds: int = 180
+
+    # Crawl4AI 200-source browser scraper worker
+    crawl4ai_base_url: str = ""
+    crawl4ai_api_token: str = field(default="", repr=False)
+    crawl4ai_enable_local_sdk: bool = False
+    crawl4ai_batch_size: int = 20
+    crawl4ai_concurrency: int = 4
+    crawl4ai_timeout_seconds: int = 180
+    scraper_max_urls: int = 200
+    scraper_max_chars_per_page: int = 8000
 
     # ChromaDB
     chroma_api_key: str = field(default="", repr=False)
@@ -357,6 +444,12 @@ class Settings:
             supabase_jwt_secret=_get(source, "SUPABASE_JWT_SECRET"),
             supabase_jwks_endpoint=_get(source, "SUPABASE_JWKS_ENDPOINT", "SUPABASE_JWKS_URL"),
             auth_cache_ttl_seconds=_get_int(source, "AUTH_CACHE_TTL_SECONDS", 60, 1, 3600),
+            metrics_token=_get(source, "METRICS_TOKEN"),
+            rate_limit_enabled=(
+                _get_bool(source, "RATE_LIMIT_ENABLED", default=True)
+                if "RATE_LIMIT_ENABLED" in source
+                else None
+            ),
             share_secret=_get(source, "SHARE_SECRET", "CHROMA_ENCRYPTION_KEY"),
             share_token_ttl_hours=_get_int(source, "SHARE_TOKEN_TTL_HOURS", 168, 1, 8760),
             groq_api_key=_get(source, "GROQ_API_KEY"),
@@ -373,6 +466,38 @@ class Settings:
             tavily_api_key=_get(source, "TAVILY_API_KEY"),
             serp_api_key=_get(source, "SERPAPI_API_KEY", "SERP_API_KEY"),
             news_api_key=_get(source, "NEWS_API_KEY"),
+            semantic_scholar_api_key=_get(source, "SEMANTIC_SCHOLAR_API_KEY"),
+            search_max_results_per_source=_get_int(
+                source, "SEARCH_MAX_RESULTS_PER_SOURCE", 20, 3, 50
+            ),
+            firecrawl_api_key=_get(source, "FIRECRAWL_API_KEY"),
+            firecrawl_base_url=_get(
+                source, "FIRECRAWL_BASE_URL", default="https://api.firecrawl.dev"
+            ).rstrip("/"),
+            firecrawl_batch_size=_get_int(source, "FIRECRAWL_BATCH_SIZE", 50, 1, 100),
+            firecrawl_max_concurrency=_get_int(
+                source, "FIRECRAWL_MAX_CONCURRENCY", 10, 1, 50
+            ),
+            firecrawl_poll_interval_seconds=_get_float(
+                source, "FIRECRAWL_POLL_INTERVAL_SECONDS", 2.0, 0.2, 10.0
+            ),
+            firecrawl_timeout_seconds=_get_int(
+                source, "FIRECRAWL_TIMEOUT_SECONDS", 180, 15, 600
+            ),
+            crawl4ai_base_url=_get(source, "CRAWL4AI_BASE_URL").rstrip("/"),
+            crawl4ai_api_token=_get(source, "CRAWL4AI_API_TOKEN"),
+            crawl4ai_enable_local_sdk=_get_bool(
+                source, "CRAWL4AI_ENABLE_LOCAL_SDK", False
+            ),
+            crawl4ai_batch_size=_get_int(source, "CRAWL4AI_BATCH_SIZE", 20, 1, 50),
+            crawl4ai_concurrency=_get_int(source, "CRAWL4AI_CONCURRENCY", 4, 1, 20),
+            crawl4ai_timeout_seconds=_get_int(
+                source, "CRAWL4AI_TIMEOUT_SECONDS", 180, 10, 600
+            ),
+            scraper_max_urls=_get_int(source, "SCRAPER_MAX_URLS", 200, 4, 500),
+            scraper_max_chars_per_page=_get_int(
+                source, "SCRAPER_MAX_CHARS_PER_PAGE", 8000, 500, 50000
+            ),
             chroma_api_key=_get(source, "CHROMA_API_KEY"),
             chroma_tenant=_get(source, "CHROMA_TENANT"),
             chroma_database=_get(source, "CHROMA_DATABASE"),

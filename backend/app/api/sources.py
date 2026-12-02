@@ -28,7 +28,7 @@ from fastapi import APIRouter, Depends, Path, Query
 from app.errors import AuthenticationError, NotFoundError
 from app.schemas.enums import CitationStatus, SourceType
 from app.schemas.errors import ApiError
-from app.security.dependencies import get_current_user, get_optional_user
+from app.security.dependencies import get_current_user
 from app.services.container import get_session_service, get_source_service
 from app.services.session_service import SessionService
 from app.services.source_service import SourceService
@@ -38,8 +38,8 @@ router = APIRouter(tags=["Source Management"])
 # Accepts both 32-character hex and UUID formats.
 ResearchIdPath = Path(
     ...,
-    pattern=r"^[a-zA-Z0-9_-]+$",
-    description="Research session id.",
+    pattern=r"^(?:[a-f0-9]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$",
+    description="Research session id (32-char hex or UUID).",
 )
 
 SourceIdPath = Path(
@@ -77,7 +77,7 @@ def _parse_datetime(value: Optional[str]) -> Optional[datetime]:
     responses=_ERRORS,
     summary="List sources for a research session",
 )
-async def list_sources(
+def list_sources(
     research_id: str = ResearchIdPath,
     source_type: Optional[SourceType] = Query(
         None, description="Filter by source type."
@@ -100,35 +100,29 @@ async def list_sources(
     order: Literal["asc", "desc"] = Query("desc", description="Sort order."),
     limit: int = Query(20, ge=1, le=100, description="Page size."),
     offset: int = Query(0, ge=0, description="Page offset."),
-    current_user: Optional[dict] = Depends(get_optional_user),
+    current_user: dict = Depends(get_current_user),
     service: SourceService = Depends(get_source_service),
     session_service: SessionService = Depends(get_session_service),
 ) -> dict:
     """Return the caller's sources for one research session, with pagination
     and optional filters."""
-    owner_id = str(current_user.get("user_id") or "").strip() if current_user else ""
-    rows = []
-    total = 0
-    if owner_id:
-        try:
-            rows, total = service.list_sources(
-                owner_id=owner_id,
-                session_id=research_id,
-                source_type=source_type.value if source_type else None,
-                publisher=publisher,
-                citation_status=citation_status.value if citation_status else None,
-                created_after=_parse_datetime(created_after),
-                created_before=_parse_datetime(created_before),
-                sort=sort,
-                order=order,
-                limit=limit,
-                offset=offset,
-            )
-        except Exception:
-            pass
+    owner_id = _owner(current_user)
+    rows, total = service.list_sources(
+        owner_id=owner_id,
+        session_id=research_id,
+        source_type=source_type.value if source_type else None,
+        publisher=publisher,
+        citation_status=citation_status.value if citation_status else None,
+        created_after=_parse_datetime(created_after),
+        created_before=_parse_datetime(created_before),
+        sort=sort,
+        order=order,
+        limit=limit,
+        offset=offset,
+    )
 
     if not rows:
-        sess = session_service.get_session(research_id, user_id=owner_id if owner_id else None) or session_service.get_session(research_id)
+        sess = session_service.get_session(research_id, user_id=owner_id)
         if sess:
             raw_sources = sess.get("sources") or sess.get("search_results_raw") or []
             if isinstance(raw_sources, list):
@@ -169,7 +163,7 @@ async def list_sources(
     responses=_ERRORS,
     summary="Get one source by ID",
 )
-async def get_source(
+def get_source(
     source_id: str = SourceIdPath,
     current_user: dict = Depends(get_current_user),
     service: SourceService = Depends(get_source_service),
@@ -185,7 +179,7 @@ async def get_source(
     responses=_ERRORS,
     summary="Aggregate source statistics for a research session",
 )
-async def source_statistics(
+def source_statistics(
     research_id: str = ResearchIdPath,
     current_user: dict = Depends(get_current_user),
     service: SourceService = Depends(get_source_service),
@@ -205,7 +199,7 @@ async def source_statistics(
     },
     summary="Update a source's citation validation status",
 )
-async def update_source_status(
+def update_source_status(
     source_id: str = SourceIdPath,
     citation_status: CitationStatus = Query(
         ..., description="New citation validation status."
@@ -228,7 +222,7 @@ async def update_source_status(
     responses=_ERRORS,
     summary="Soft-delete a source",
 )
-async def delete_source(
+def delete_source(
     source_id: str = SourceIdPath,
     current_user: dict = Depends(get_current_user),
     service: SourceService = Depends(get_source_service),
