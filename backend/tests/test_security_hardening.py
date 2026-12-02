@@ -397,3 +397,41 @@ def test_metrics_requires_auth_or_token_outside_test_env(tmp_path: Path) -> None
         assert tc.get("/metrics").status_code == 401
         ok = tc.get("/metrics", headers={"X-Metrics-Token": "scrape-secret-123"})
         assert ok.status_code == 200
+
+
+def test_cors_allows_production_vercel_deployment_and_blocks_foreign_origins(tmp_path: Path) -> None:
+    settings = dataclasses.replace(
+        get_settings(),
+        app_env="production",
+        rate_limit_enabled=False,
+        reports_dir=tmp_path / "reports",
+        exports_dir=tmp_path / "reports" / "exports",
+        sessions_db_path=tmp_path / "sessions.db",
+        log_file=None,
+    )
+    with TestClient(create_app(settings), raise_server_exceptions=False) as client:
+        for origin in (
+            "https://frontend-ashy-omega-87.vercel.app",
+            "https://research-ai-quest.vercel.app",
+        ):
+            allowed = client.options(
+                "/projects",
+                headers={
+                    "Origin": origin,
+                    "Access-Control-Request-Method": "GET",
+                    "Access-Control-Request-Headers": "authorization",
+                },
+            )
+            assert allowed.status_code == 200
+            assert allowed.headers.get("access-control-allow-origin") == origin
+
+        blocked = client.options(
+            "/projects",
+            headers={
+                "Origin": "https://evil.vercel.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "authorization",
+            },
+        )
+        assert blocked.status_code == 400
+        assert "access-control-allow-origin" not in blocked.headers

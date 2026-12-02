@@ -123,7 +123,7 @@ def create_app(settings: Optional[Settings] = None) -> FastAPI:
         CORSMiddleware,
         allow_origins=list(settings.allowed_origins),
         allow_origin_regex=(
-            r"^https://research-ai-quest(-[a-z0-9-]+)?\.vercel\.app$"
+            r"^https://(?:research-ai-quest|frontend)(?:-[a-z0-9-]+)*\.vercel\.app$"
             if settings.app_env != "test"
             else None
         ),

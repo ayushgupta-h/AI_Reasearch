@@ -252,6 +252,7 @@ class Settings:
         "http://127.0.0.1:8124",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        "https://frontend-ashy-omega-87.vercel.app",
     )
     cors_allow_credentials: bool = False
 
