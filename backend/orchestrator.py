@@ -63,7 +63,11 @@ from search_sources import SearchOrchestrator, SearchResult
 from citation_validator import CitationValidator
 from report_exporter import ReportExporter
 from report_cleaner import clean_report_markdown
-from knowledge_base import ResearchKnowledgeBase
+from knowledge_base import (
+    ResearchKnowledgeBase,
+    is_local_chroma_allowed,
+    lightweight_rag_retrieve,
+)
 from app.checkpointing import PostgresCheckpointer
 from app.services.source_credibility import (
     SourceCredibilityService,
@@ -801,17 +805,26 @@ class MultiAgentOrchestrator:
                 "elapsed_seconds": batch.elapsed_seconds,
                 "research_mode": mode_spec.name,
             }
-            scraped_pages = [
-                {
-                    "url": p.url,
-                    "title": p.title,
-                    "content": p.content,
-                    "word_count": p.word_count,
-                    "engine": p.engine,
-                }
-                for p in batch.pages
-                if p.success and p.content
-            ]
+            # Cap per-page content and total page count stored in LangGraph state so
+            # checkpoints stay lightweight (<120 KB instead of multi-MB) on 512MB RAM.
+            scraped_pages = []
+            cumulative_chars = 0
+            for p in batch.pages:
+                if not p.success or not p.content:
+                    continue
+                if len(scraped_pages) >= 25 or cumulative_chars >= 90_000:
+                    break
+                bounded_content = p.content[:3500]
+                cumulative_chars += len(bounded_content)
+                scraped_pages.append(
+                    {
+                        "url": p.url,
+                        "title": p.title,
+                        "content": bounded_content,
+                        "word_count": p.word_count,
+                        "engine": p.engine,
+                    }
+                )
             self._publish("scraper.completed", scraping_stats)
 
             if scraped_pages:
@@ -890,39 +903,60 @@ class MultiAgentOrchestrator:
             style="bold magenta"
         ))
 
-        kb = ResearchKnowledgeBase(topic=refined_query)
-
-        # ── Index all available evidence ───────────────────────────────────
+        # ── Index & retrieve all available evidence ─────────────────────────
         search_results_raw = state.get("search_results_raw", [])
         scraped_pages = state.get("scraped_pages") or []
         scraped_content = state.get("scraped_content", "")
 
-        indexed_search = kb.index_search_results(search_results_raw)
-        if scraped_pages:
-            indexed_scrape = kb.index_scraped_pages(scraped_pages)
-        else:
-            indexed_scrape = kb.index_scraped_content(scraped_content)
-        total_indexed = indexed_search + indexed_scrape
-
-        console.print(f"  [cyan]📥 Total chunks indexed: {total_indexed}[/cyan]")
-
-        # ── Retrieve for every sub-query + focus area ──────────────────────
         retrieval_queries = [refined_query] + sub_queries[:6] + focus_areas[:3]
         retrieval_queries = list(dict.fromkeys(q for q in retrieval_queries if q))  # dedup
 
+        total_indexed = 0
         rag_parts: List[str] = []
-        seen_chunks: set = set()
 
-        for rq in retrieval_queries:
-            console.print(f"  [dim]🔍 RAG retrieve: {rq[:70]}[/dim]")
-            context_str = kb.retrieve_for_analysis(rq, k=10, max_chars=3000)
-            if context_str and context_str not in seen_chunks:
-                seen_chunks.add(context_str)
-                rag_parts.append(f"Query: {rq}\n{context_str}")
+        if is_local_chroma_allowed():
+            try:
+                kb = ResearchKnowledgeBase(topic=refined_query)
+                indexed_search = kb.index_search_results(search_results_raw)
+                if scraped_pages:
+                    indexed_scrape = kb.index_scraped_pages(scraped_pages)
+                else:
+                    indexed_scrape = kb.index_scraped_content(scraped_content)
+                total_indexed = indexed_search + indexed_scrape
+                console.print(f"  [cyan]📥 Total chunks indexed: {total_indexed}[/cyan]")
+
+                seen_chunks: set = set()
+                for rq in retrieval_queries:
+                    console.print(f"  [dim]🔍 RAG retrieve: {rq[:70]}[/dim]")
+                    context_str = kb.retrieve_for_analysis(rq, k=10, max_chars=3000)
+                    if context_str and context_str not in seen_chunks:
+                        seen_chunks.add(context_str)
+                        rag_parts.append(f"Query: {rq}\n{context_str}")
+
+                kb.display_stats()
+            except Exception as rag_exc:
+                console.print(
+                    f"  [yellow]⚠ Vector RAG skipped ({rag_exc}); using lightweight lexical retrieval.[/yellow]"
+                )
+                total_indexed, rag_parts = lightweight_rag_retrieve(
+                    retrieval_queries,
+                    search_results_raw,
+                    scraped_pages,
+                    scraped_content,
+                )
+        else:
+            console.print(
+                "  [cyan]⚡ Using lightweight in-memory RAG retrieval (low-RAM production mode).[/cyan]"
+            )
+            total_indexed, rag_parts = lightweight_rag_retrieve(
+                retrieval_queries,
+                search_results_raw,
+                scraped_pages,
+                scraped_content,
+            )
 
         rag_context = "\n\n" + "="*60 + "\n\n".join(rag_parts) if rag_parts else ""
 
-        kb.display_stats()
         console.print(Panel(
             f"✅ RAG complete: {total_indexed} chunks indexed, "
             f"{len(rag_parts)} context blocks retrieved",

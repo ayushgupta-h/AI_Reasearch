@@ -448,3 +448,204 @@ class TestPipelineHangAndDeliveryFixes:
         assert report.verified == 0
         assert all(r.status_label == "timeout" for r in report.results)
         assert elapsed < 1.0
+
+
+class TestLowRamProductionSafeguards:
+    def test_lightweight_rag_retrieve_ranks_relevant_passages_without_chroma(self) -> None:
+        from knowledge_base import lightweight_rag_retrieve
+
+        search_results = [
+            {
+                "title": "YC Work at a Startup AI Internships",
+                "snippet": "Apply directly on workatastartup.com for Bengaluru and remote ML internships.",
+                "url": "https://www.workatastartup.com/jobs",
+                "source_name": "tavily",
+            },
+            {
+                "title": "Unrelated Gardening Guide",
+                "snippet": "Water tomatoes every morning in warm summer climates.",
+                "url": "https://garden.example.com/tomatoes",
+                "source_name": "ddg",
+            },
+        ]
+        scraped_pages = [
+            {
+                "url": "https://careers.example.ai/ml-intern",
+                "title": "AI/ML Engineering Intern 2026",
+                "content": "Requirements: PyTorch, LLM fine-tuning, open to B.Tech final-year students in Bengaluru.",
+                "engine": "httpx",
+            }
+        ]
+        total_chunks, rag_parts = lightweight_rag_retrieve(
+            ["AI ML internship Bengaluru PyTorch"],
+            search_results,
+            scraped_pages,
+            k=2,
+            max_chars_per_query=2000,
+        )
+
+        assert total_chunks >= 3
+        assert len(rag_parts) == 1
+        assert "PyTorch" in rag_parts[0]
+        assert "tomatoes" not in rag_parts[0]
+
+    def test_reader_node_caps_scraped_page_size_and_count(self, monkeypatch) -> None:
+        from orchestrator import MultiAgentOrchestrator
+        from app.services import crawl4ai_scraper
+
+        huge_text = "word " * 12_000  # ~60 KB per page
+        fake_pages = [
+            SimpleNamespace(
+                url=f"https://example.com/page-{i}",
+                title=f"Page {i}",
+                content=huge_text,
+                word_count=12_000,
+                engine="httpx",
+                success=True,
+            )
+            for i in range(40)
+        ]
+        fake_batch = SimpleNamespace(
+            pages=fake_pages,
+            attempted=40,
+            succeeded=40,
+            failed=0,
+            engine="httpx",
+            elapsed_seconds=0.5,
+        )
+        fake_scraper = MagicMock()
+        fake_scraper.scrape_urls_sync.return_value = fake_batch
+        monkeypatch.setattr("orchestrator.Crawl4AIScraperService", lambda _settings: fake_scraper)
+
+        orch = MultiAgentOrchestrator.__new__(MultiAgentOrchestrator)
+        orch._publish = MagicMock()
+        orch.llm = MagicMock()
+        orch.llm.invoke.return_value = SimpleNamespace(content="Synthesized digest")
+
+        out = orch.reader_node({
+            "topic": "AI engineering internships",
+            "research_mode": "deep",
+            "research_request": {"refined_query": "AI engineering internships"},
+            "top_urls": [f"https://example.com/page-{i}" for i in range(40)],
+            "search_results": "",
+            "logs": [],
+        })
+
+        assert len(out["scraped_pages"]) <= 25
+        assert all(len(p["content"]) <= 3500 for p in out["scraped_pages"])
+        assert sum(len(p["content"]) for p in out["scraped_pages"]) <= 95_000
+
+    def test_rag_node_skips_chromadb_in_production_without_cloud_chroma(self, monkeypatch) -> None:
+        import builtins
+        from orchestrator import MultiAgentOrchestrator
+
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.delenv("CHROMA_API_KEY", raising=False)
+        monkeypatch.delenv("ENABLE_LOCAL_CHROMA", raising=False)
+
+        real_import = builtins.__import__
+
+        def guard_chromadb(name, *args, **kwargs):
+            if name == "chromadb" or name.startswith("chromadb."):
+                raise AssertionError("chromadb must not be imported in low-RAM production mode")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guard_chromadb)
+
+        orch = MultiAgentOrchestrator.__new__(MultiAgentOrchestrator)
+        out = orch.rag_node({
+            "topic": "AI startups hiring interns",
+            "research_request": {
+                "refined_query": "AI startups hiring interns",
+                "sub_queries": ["YC AI startups engineering intern"],
+                "focus_areas": ["Bengaluru"],
+            },
+            "search_results_raw": [
+                {
+                    "title": "YC Startup AI Internships",
+                    "snippet": "Remote and Bengaluru AI engineering internships open for 2026.",
+                    "url": "https://www.workatastartup.com/interns",
+                    "source_name": "tavily",
+                }
+            ],
+            "scraped_pages": [],
+            "scraped_content": "",
+            "logs": [],
+        })
+
+        assert out["status"] == "rag_completed"
+        assert "YC Startup AI Internships" in out["rag_context"]
+
+    def test_checkpointer_put_avoids_memory_leak_and_get_tuple(self) -> None:
+        from app.checkpointing.postgres_checkpointer import PostgresCheckpointer
+
+        class _MockResult:
+            def __init__(self, rows):
+                self._rows = rows
+
+            def fetchall(self):
+                return self._rows
+
+        class _MockConn:
+            def __init__(self):
+                self.queries = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params=()):
+                self.queries.append((sql, params))
+                if "SELECT checkpoint_id" in sql:
+                    return _MockResult([("parent-cp-0",)])
+                return _MockResult([])
+
+            def commit(self):
+                pass
+
+        class _MockEngine:
+            def __init__(self):
+                self.conn = _MockConn()
+
+            def connect(self):
+                return self.conn
+
+        engine = _MockEngine()
+        cp = PostgresCheckpointer(engine=engine)
+        cp.get_tuple = MagicMock(side_effect=AssertionError("put() should not call get_tuple()"))
+
+        saved = cp.put(
+            {"configurable": {"thread_id": "t-1", "owner_id": "u-1"}},
+            {"id": "cp-new", "v": 1, "channel_values": {"topic": "x"}},
+            {"step": 1},
+            {},
+        )
+
+        assert saved["configurable"]["checkpoint_id"] == "cp-new"
+        assert cp._memory_store == {}
+        insert_params = [p for sql, p in engine.conn.queries if "INSERT INTO langgraph_checkpoints" in sql][0]
+        assert insert_params[3] == "parent-cp-0"
+
+    def test_memory_service_disables_chroma_only_in_low_ram_production(self) -> None:
+        from app.services.research_memory_service import ResearchMemoryService
+
+        prod_local = Settings.from_env(
+            env={"APP_ENV": "production", "SHARE_SECRET": "x" * 32, "DATABASE_URL": ""}
+        )
+        prod_cloud = Settings.from_env(
+            env={
+                "APP_ENV": "production",
+                "SHARE_SECRET": "x" * 32,
+                "DATABASE_URL": "",
+                "CHROMA_API_KEY": "ck-1",
+                "CHROMA_TENANT": "tenant-1",
+                "CHROMA_DATABASE": "db-1",
+            }
+        )
+        dev_local = _test_settings(Path("."))
+
+        assert ResearchMemoryService(settings=prod_local)._use_chroma() is False
+        assert ResearchMemoryService(settings=prod_cloud)._use_chroma() is True
+        assert ResearchMemoryService(settings=dev_local)._use_chroma() is True

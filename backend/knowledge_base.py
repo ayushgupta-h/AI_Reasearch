@@ -74,14 +74,24 @@ _EMBEDDINGS_LOCK = threading.Lock()
 _EMBEDDINGS_CACHE: Dict[str, Any] = {}
 
 
+def is_local_chroma_allowed() -> bool:
+    """Return True when local ChromaDB indexing/search may be used in this process."""
+    app_env = os.getenv("APP_ENV", "").strip().lower()
+    if app_env != "production":
+        return True
+    if os.getenv("CHROMA_API_KEY", "").strip():
+        return True
+    return os.getenv("ENABLE_LOCAL_CHROMA", "").strip().lower() in ("1", "true", "yes")
+
+
 def _get_embeddings():
     """
     Return a cached LangChain-compatible embeddings object.
 
     Priority:
       1. GoogleGenerativeAIEmbeddings (models/gemini-embedding-001, cloud API, 0MB RAM, fast)
-      2. HuggingFaceEmbeddings (sentence-transformers/all-MiniLM-L6-v2, local fallback)
-      3. FakeEmbeddings (zero-dep fallback, random vectors — for CI / testing)
+      2. HuggingFaceEmbeddings (sentence-transformers/all-MiniLM-L6-v2, skipped in low-RAM production)
+      3. FakeEmbeddings (zero-dep fallback, random vectors — for CI / testing / low-RAM production)
     """
     gemini_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or ""
     if gemini_key in _EMBEDDINGS_CACHE:
@@ -102,7 +112,11 @@ def _get_embeddings():
             except Exception as e:
                 console.print(f"  [yellow]⚠ Gemini embeddings failed ({e}). Falling back to HuggingFace/Fake...[/yellow]")
 
-        if emb is None:
+        allow_local_embeddings = (
+            os.getenv("APP_ENV", "").strip().lower() != "production"
+            or os.getenv("ENABLE_LOCAL_EMBEDDINGS", "").strip().lower() in ("1", "true", "yes")
+        )
+        if emb is None and allow_local_embeddings:
             try:
                 from langchain_huggingface import HuggingFaceEmbeddings  # type: ignore
                 emb = HuggingFaceEmbeddings(
@@ -119,6 +133,120 @@ def _get_embeddings():
 
         _EMBEDDINGS_CACHE[gemini_key] = emb
         return emb
+
+
+_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+    "have", "has", "had", "not", "but", "into", "about", "what", "when", "where",
+    "which", "who", "how", "all", "any", "can", "will", "just", "more", "than",
+    "also", "been", "being", "their", "they", "them", "these", "those", "such",
+})
+
+
+def _tokenize_terms(text: str) -> List[str]:
+    return [
+        tok
+        for tok in re.findall(r"[a-zA-Z0-9]{2,}", text.lower())
+        if tok not in _STOPWORDS
+    ]
+
+
+def lightweight_rag_retrieve(
+    queries: List[str],
+    search_results_raw: List[Dict[str, Any]],
+    scraped_pages: List[Dict[str, Any]],
+    scraped_content: str = "",
+    *,
+    k: int = 10,
+    max_chars_per_query: int = 3000,
+    max_chunks: int = 120,
+) -> tuple[int, List[str]]:
+    """Pure-Python keyword/IDF RAG retriever with zero ChromaDB or local-model RAM footprint."""
+    import math
+
+    corpus_chunks: List[Dict[str, Any]] = []
+
+    def _add_doc(text: str, meta: Dict[str, Any]) -> None:
+        if len(corpus_chunks) >= max_chunks:
+            return
+        for chunk in _chunk_text(text[:3500]):
+            corpus_chunks.append({"text": chunk, "meta": meta, "terms": set(_tokenize_terms(chunk))})
+            if len(corpus_chunks) >= max_chunks:
+                break
+
+    for r in search_results_raw or []:
+        if not isinstance(r, dict):
+            continue
+        title = str(r.get("title") or "")
+        snippet = str(r.get("snippet") or "")
+        url = str(r.get("url") or "")
+        source = str(r.get("source_name") or "unknown")
+        combined = f"Title: {title}\nSource: {source}\nURL: {url}\n\n{snippet}".strip()
+        if combined:
+            _add_doc(combined, {"url": url, "source_name": source, "title": title})
+
+    if scraped_pages:
+        for page in scraped_pages:
+            if not isinstance(page, dict):
+                continue
+            content = str(page.get("content") or "").strip()
+            if not content:
+                continue
+            url = str(page.get("url") or "").strip()
+            title = str(page.get("title") or "").strip()
+            engine = str(page.get("engine") or "crawl4ai").strip()
+            combined = f"Title: {title}\nURL: {url}\n\n{content}" if title else f"URL: {url}\n\n{content}"
+            _add_doc(combined, {"url": url, "source_name": engine, "title": title})
+    elif scraped_content:
+        _add_doc(str(scraped_content), {"url": "", "source_name": "scrape", "title": ""})
+
+    if not corpus_chunks:
+        return 0, []
+
+    n_docs = len(corpus_chunks)
+    df: Dict[str, int] = {}
+    for ch in corpus_chunks:
+        for t in ch["terms"]:
+            df[t] = df.get(t, 0) + 1
+
+    rag_parts: List[str] = []
+    seen_blocks: set[str] = set()
+    for rq in queries:
+        q_terms = _tokenize_terms(rq)
+        scored: List[tuple[float, int, Dict[str, Any]]] = []
+        for idx, ch in enumerate(corpus_chunks):
+            score = 0.0
+            for qt in q_terms:
+                if qt in ch["terms"]:
+                    score += math.log((n_docs + 1) / (df.get(qt, 0) + 1)) + 1.0
+            meta_url = str(ch["meta"].get("url") or "").lower()
+            meta_title = str(ch["meta"].get("title") or "").lower()
+            for qt in q_terms:
+                if qt in meta_title:
+                    score += 0.5
+                elif qt in meta_url:
+                    score += 0.25
+            scored.append((score, -idx, ch))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        selected: List[str] = []
+        total_chars = 0
+        for score, _neg_idx, ch in scored[:k]:
+            if q_terms and score <= 0 and selected:
+                continue
+            src = ch["meta"].get("url") or ch["meta"].get("source_name") or "KB"
+            piece = f"[{src}]\n{ch['text']}"
+            if total_chars + len(piece) > max_chars_per_query:
+                break
+            selected.append(piece)
+            total_chars += len(piece)
+
+        context_str = "\n\n---\n\n".join(selected)
+        if context_str and context_str not in seen_blocks:
+            seen_blocks.add(context_str)
+            rag_parts.append(f"Query: {rq}\n{context_str}")
+
+    return len(corpus_chunks), rag_parts
 
 
 # ─── Text Chunker ─────────────────────────────────────────────────────────────
@@ -355,6 +483,15 @@ class ResearchKnowledgeBase:
 
         if not all_chunks:
             return 0
+
+        try:
+            max_chunks = max(1, int(os.getenv("RAG_MAX_CHUNKS_PER_INDEX", "120")))
+        except ValueError:
+            max_chunks = 120
+        if len(all_chunks) > max_chunks:
+            all_chunks = all_chunks[:max_chunks]
+            all_metas = all_metas[:max_chunks]
+            all_ids = all_ids[:max_chunks]
 
         vs = self._get_vectorstore()
         # Add in batches of 100 to avoid ChromaDB limits

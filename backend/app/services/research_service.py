@@ -19,6 +19,7 @@ are identical to the original implementation.
 from __future__ import annotations
 
 import asyncio
+import os
 import queue
 import threading
 import time
@@ -83,6 +84,30 @@ def is_provider_error(exc: BaseException) -> bool:
 def brief_error(exc: BaseException, limit: int = 160) -> str:
     text = " ".join(redact(exc).split())
     return (text[:limit] + "…") if len(text) > limit else text
+
+
+_PIPELINE_SEMAPHORE_LOCK = threading.Lock()
+_PIPELINE_SEMAPHORES: Dict[int, threading.Semaphore] = {}
+
+
+def _get_pipeline_semaphore(settings: Settings) -> threading.Semaphore:
+    """Bound concurrent pipeline runs per worker (1 in 512 MB production by default)."""
+    raw_limit = os.getenv("MAX_CONCURRENT_RESEARCH_RUNS", "").strip()
+    if raw_limit:
+        try:
+            limit = max(1, int(raw_limit))
+        except ValueError:
+            limit = 1
+    elif str(getattr(settings, "app_env", "") or "").strip().lower() == "production":
+        limit = 1
+    else:
+        limit = 4
+    with _PIPELINE_SEMAPHORE_LOCK:
+        sem = _PIPELINE_SEMAPHORES.get(limit)
+        if sem is None:
+            sem = threading.Semaphore(limit)
+            _PIPELINE_SEMAPHORES[limit] = sem
+        return sem
 
 
 class ResearchService:
@@ -162,81 +187,103 @@ class ResearchService:
         failures: List[str] = []
         chain = self.provider_chain(request.provider)
 
-        with capture_stdout(writer):
-            for attempt, provider in enumerate(chain):
-                if cancel_event.is_set():
-                    logger.info("research.cancelled_before_attempt", extra={"agent": provider})
-                    return
-                try:
-                    if attempt:
-                        event_queue.put((
-                            "agent_start",
-                            f"Provider '{chain[attempt - 1]}' is unavailable "
-                            f"(quota / rate limit) — retrying with '{provider}'...",
-                        ))
-                    else:
-                        event_queue.put((
-                            "agent_start",
-                            f"Strategist: Initialising Multi-Agent Orchestrator ({provider})...",
-                        ))
-
-                    event_queue.put((
-                        "agent_start",
-                        f"Strategist: Launching research pipeline for: {request.topic}",
-                    ))
-                    candidate = dict(
-                        self._executor.execute(
-                            ResearchExecutionRequest(
-                                topic=request.topic,
-                                provider=provider,
-                                max_revisions=request.max_revisions,
-                                approval_threshold=request.approval_threshold,
-                                output_dir=str(request.output_dir),
-                                research_id=research_id,
-                                require_plan_approval=bool(
-                                    getattr(request, "require_plan_approval", False)
-                                ),
-                                research_mode=str(
-                                    getattr(request, "research_mode", "simple") or "simple"
-                                ),
-                            ),
-                            user_id=user_id,
-                        )
-                    )
-
-                    status = str(candidate.get("status", "") or "")
-                    if (
-                        status in ("refined", "critic_completed", "written")
-                        and (candidate.get("final_report") or candidate.get("report"))
-                    ):
-                        candidate["final_report"] = (
-                            candidate.get("final_report") or candidate.get("report") or ""
-                        )
-                        candidate["status"] = "completed"
-                        status = "completed"
-
-                    if status in (
-                        "completed",
-                        "cancelled",
-                        "awaiting_plan_approval",
-                        "awaiting_human_approval",
-                        "changes_requested",
-                        "rejected",
-                    ):
-                        final_state = candidate
-                        used_provider = provider
-                        break
-
-                    failures.append(f"{provider}: pipeline ended with status '{status}'")
-                except Exception as exc:
-                    failures.append(f"{provider}: {brief_error(exc)}")
-                    logger.exception(
-                        "research.provider_failed",
-                        extra={"agent": provider, "error_code": "llm_provider_failed"},
-                    )
-                    if attempt < len(chain) - 1:
-                        continue
+        sem = _get_pipeline_semaphore(self._settings)
+        acquired = False
+        notified_queued = False
+        try:
+            while not cancel_event.is_set():
+                if sem.acquire(timeout=1.0):
+                    acquired = True
                     break
+                if not notified_queued:
+                    notified_queued = True
+                    event_queue.put((
+                        "progress",
+                        "Queued behind an active research run — starting shortly...",
+                    ))
+
+            if not acquired or cancel_event.is_set():
+                logger.info("research.cancelled_while_queued", extra={"agent": "pipeline"})
+                return
+
+            with capture_stdout(writer):
+                for attempt, provider in enumerate(chain):
+                    if cancel_event.is_set():
+                        logger.info("research.cancelled_before_attempt", extra={"agent": provider})
+                        return
+                    try:
+                        if attempt:
+                            event_queue.put((
+                                "agent_start",
+                                f"Provider '{chain[attempt - 1]}' is unavailable "
+                                f"(quota / rate limit) — retrying with '{provider}'...",
+                            ))
+                        else:
+                            event_queue.put((
+                                "agent_start",
+                                f"Strategist: Initialising Multi-Agent Orchestrator ({provider})...",
+                            ))
+
+                        event_queue.put((
+                            "agent_start",
+                            f"Strategist: Launching research pipeline for: {request.topic}",
+                        ))
+                        candidate = dict(
+                            self._executor.execute(
+                                ResearchExecutionRequest(
+                                    topic=request.topic,
+                                    provider=provider,
+                                    max_revisions=request.max_revisions,
+                                    approval_threshold=request.approval_threshold,
+                                    output_dir=str(request.output_dir),
+                                    research_id=research_id,
+                                    require_plan_approval=bool(
+                                        getattr(request, "require_plan_approval", False)
+                                    ),
+                                    research_mode=str(
+                                        getattr(request, "research_mode", "simple") or "simple"
+                                    ),
+                                ),
+                                user_id=user_id,
+                            )
+                        )
+
+                        status = str(candidate.get("status", "") or "")
+                        if (
+                            status in ("refined", "critic_completed", "written")
+                            and (candidate.get("final_report") or candidate.get("report"))
+                        ):
+                            candidate["final_report"] = (
+                                candidate.get("final_report") or candidate.get("report") or ""
+                            )
+                            candidate["status"] = "completed"
+                            status = "completed"
+
+                        if status in (
+                            "completed",
+                            "cancelled",
+                            "awaiting_plan_approval",
+                            "awaiting_human_approval",
+                            "changes_requested",
+                            "rejected",
+                        ):
+                            final_state = candidate
+                            used_provider = provider
+                            break
+
+                        failures.append(f"{provider}: pipeline ended with status '{status}'")
+                    except Exception as exc:
+                        failures.append(f"{provider}: {brief_error(exc)}")
+                        logger.exception(
+                            "research.provider_failed",
+                            extra={"agent": provider, "error_code": "llm_provider_failed"},
+                        )
+                        if attempt < len(chain) - 1:
+                            continue
+                        break
+        finally:
+            if acquired:
+                sem.release()
 
         if final_state is None:
             raise LLMProviderError(

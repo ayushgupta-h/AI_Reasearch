@@ -122,6 +122,12 @@ SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
 FROM langgraph_checkpoints
 WHERE thread_id = %s AND checkpoint_ns = %s AND owner_id = %s
 """
+_SELECT_PARENT_SQL = """
+SELECT checkpoint_id
+FROM langgraph_checkpoints
+WHERE thread_id = %s AND checkpoint_ns = %s AND owner_id = %s
+ORDER BY created_at DESC LIMIT 1
+"""
 _LIST_SQL = """
 SELECT thread_id, checkpoint_ns, checkpoint_id, parent_checkpoint_id,
        type, checkpoint, metadata, owner_id, created_at
@@ -305,45 +311,24 @@ class PostgresCheckpointer(BaseCheckpointSaver):
                 "config['configurable']"
             )
 
-        parent_id = None
-        existing = self.get_tuple(config)
-        if existing is not None and existing.parent_config:
-            parent_cfg = existing.parent_config.get("configurable", {})
-            parent_id = parent_cfg.get("checkpoint_id")
+        parent_id: Optional[str] = _checkpoint_id(config)
+        persisted_to_pg = False
 
-        # Always save to in-memory fallback store
-        saved_tuple = CheckpointTuple(
-            config={
-                "configurable": {
-                    "thread_id": thread_id,
-                    "checkpoint_ns": checkpoint_ns,
-                    "checkpoint_id": checkpoint_id,
-                }
-            },
-            checkpoint=checkpoint,
-            metadata=metadata,
-            parent_config=(
-                {
-                    "configurable": {
-                        "thread_id": thread_id,
-                        "checkpoint_ns": checkpoint_ns,
-                        "checkpoint_id": parent_id,
-                    }
-                }
-                if parent_id
-                else None
-            ),
-            pending_writes=None,
-        )
-        self._memory_store[(thread_id, checkpoint_ns, checkpoint_id)] = saved_tuple
-        self._memory_store[(thread_id, checkpoint_ns, "")] = saved_tuple
-
-        # Best-effort persistence to PostgreSQL
+        # Best-effort persistence to PostgreSQL without downloading full prior blobs.
         if not self._pg_disabled:
             try:
                 self.ensure_schema()
                 engine = self._get_engine()
                 with engine.connect() as connection:
+                    if parent_id is None:
+                        parent_rows = _exec_sql(
+                            connection,
+                            _SELECT_PARENT_SQL,
+                            (thread_id, checkpoint_ns, owner_id),
+                        ).fetchall()
+                        if parent_rows:
+                            parent_id = str(parent_rows[0][0])
+
                     _exec_sql(
                         connection,
                         _INSERT_SQL,
@@ -360,9 +345,48 @@ class PostgresCheckpointer(BaseCheckpointSaver):
                         ),
                     )
                     connection.commit()
+                    persisted_to_pg = True
             except Exception as exc:
                 logger.warning("postgres_checkpointer.put_failed_using_memory: %s", exc)
                 self._pg_disabled = True
+
+        # Only cache in process RAM when PostgreSQL is unavailable; never retain
+        # multi-MB checkpoints in memory when Postgres already persisted them.
+        if not persisted_to_pg:
+            if parent_id is None:
+                existing_mem = self._memory_store.get((thread_id, checkpoint_ns, ""))
+                if existing_mem is not None:
+                    parent_id = existing_mem.config.get("configurable", {}).get("checkpoint_id")
+
+            saved_tuple = CheckpointTuple(
+                config={
+                    "configurable": {
+                        "thread_id": thread_id,
+                        "checkpoint_ns": checkpoint_ns,
+                        "checkpoint_id": checkpoint_id,
+                    }
+                },
+                checkpoint=checkpoint,
+                metadata=metadata,
+                parent_config=(
+                    {
+                        "configurable": {
+                            "thread_id": thread_id,
+                            "checkpoint_ns": checkpoint_ns,
+                            "checkpoint_id": parent_id,
+                        }
+                    }
+                    if parent_id
+                    else None
+                ),
+                pending_writes=None,
+            )
+            self._memory_store[(thread_id, checkpoint_ns, checkpoint_id)] = saved_tuple
+            self._memory_store[(thread_id, checkpoint_ns, "")] = saved_tuple
+            if len(self._memory_store) > 50:
+                oldest_keys = list(self._memory_store.keys())[: len(self._memory_store) - 50]
+                for k in oldest_keys:
+                    self._memory_store.pop(k, None)
 
         return {
             "configurable": {

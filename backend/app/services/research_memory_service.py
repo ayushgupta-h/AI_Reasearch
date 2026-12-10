@@ -16,6 +16,7 @@ impossible by construction.
 
 from __future__ import annotations
 
+import os
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional
@@ -69,6 +70,24 @@ class ResearchMemoryService:
     ) -> None:
         self._settings = settings or get_settings()
         self._repo = build_memory_repository(self._settings)
+
+    def _use_chroma(self) -> bool:
+        """Return True when ChromaDB vector indexing/retrieval should run.
+
+        On 512 MB production containers without Chroma Cloud configured, local
+        ChromaDB / onnxruntime / sentence-transformers are disabled to prevent OOM
+        crashes unless explicitly opted in via ENABLE_LOCAL_CHROMA=1.
+        """
+        has_cloud = bool(
+            self._settings.chroma_api_key
+            and self._settings.chroma_tenant
+            and self._settings.chroma_database
+        )
+        if has_cloud:
+            return True
+        if str(self._settings.app_env or "").strip().lower() != "production":
+            return True
+        return os.getenv("ENABLE_LOCAL_CHROMA", "").strip().lower() in ("1", "true", "yes")
 
     # ── Write ──────────────────────────────────────────────────────────
 
@@ -128,35 +147,36 @@ class ResearchMemoryService:
                 "updated_at": now,
             }
 
-        # Mirror into ChromaDB for semantic retrieval.
+        # Mirror into ChromaDB for semantic retrieval when enabled.
         chroma_id: Optional[str] = None
-        try:
-            store = ResearchMemoryStore(
-                settings=self._settings,
-                user_id=user_id,
-                project_id=project_id,
-                session_id=session_id,
-            )
-            chroma_id = store.add_memory(
-                memory_id=pg_record["id"],
-                content=content,
-                content_type=content_type,
-                verification_status=verification_status,
-                source_id=source_id,
-                confidence=confidence,
-                extra_metadata=(
-                    {"metadata_json": metadata_json} if metadata_json else None
-                ),
-            )
-            # Link the chroma_id back to the PG record.
-            self._repo.update_memory(
-                memory_id=pg_record["id"],
-                user_id=user_id,
-                chroma_id=chroma_id,
-            )
-            pg_record["chroma_id"] = chroma_id
-        except Exception as exc:  # Chroma failure must not break persistence
-            logger.warning("memory.chroma_mirror_failed", extra={"error": str(exc)})
+        if self._use_chroma():
+            try:
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=user_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                )
+                chroma_id = store.add_memory(
+                    memory_id=pg_record["id"],
+                    content=content,
+                    content_type=content_type,
+                    verification_status=verification_status,
+                    source_id=source_id,
+                    confidence=confidence,
+                    extra_metadata=(
+                        {"metadata_json": metadata_json} if metadata_json else None
+                    ),
+                )
+                # Link the chroma_id back to the PG record.
+                self._repo.update_memory(
+                    memory_id=pg_record["id"],
+                    user_id=user_id,
+                    chroma_id=chroma_id,
+                )
+                pg_record["chroma_id"] = chroma_id
+            except Exception as exc:  # Chroma failure must not break persistence
+                logger.warning("memory.chroma_mirror_failed", extra={"error": str(exc)})
 
         return self._to_record(pg_record)
 
@@ -186,25 +206,26 @@ class ResearchMemoryService:
         if pg_record is None:
             return None
 
-        # Mirror into ChromaDB.
-        try:
-            store = ResearchMemoryStore(
-                settings=self._settings,
-                user_id=user_id,
-                project_id=pg_record.get("project_id"),
-                session_id=pg_record.get("session_id"),
-            )
-            store.update_memory(
-                memory_id=memory_id,
-                content=content,
-                verification_status=verification_status,
-                confidence=confidence,
-                extra_metadata=(
-                    {"metadata_json": metadata_json} if metadata_json else None
-                ),
-            )
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("memory.chroma_update_failed", extra={"error": str(exc)})
+        # Mirror into ChromaDB when enabled.
+        if self._use_chroma():
+            try:
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=user_id,
+                    project_id=pg_record.get("project_id"),
+                    session_id=pg_record.get("session_id"),
+                )
+                store.update_memory(
+                    memory_id=memory_id,
+                    content=content,
+                    verification_status=verification_status,
+                    confidence=confidence,
+                    extra_metadata=(
+                        {"metadata_json": metadata_json} if metadata_json else None
+                    ),
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning("memory.chroma_update_failed", extra={"error": str(exc)})
 
         return self._to_record(pg_record)
 
@@ -215,7 +236,7 @@ class ResearchMemoryService:
             return False
         record = self._repo.get_memory(memory_id=memory_id, user_id=user_id)
         chroma_id = record.get("chroma_id") if record else None
-        if chroma_id:
+        if chroma_id and self._use_chroma():
             try:
                 store = ResearchMemoryStore(
                     settings=self._settings,
@@ -237,14 +258,15 @@ class ResearchMemoryService:
             logger.warning(f"PostgreSQL get_knowledge_stats warning: {exc}")
 
         chroma_stats: Dict[str, int] = {}
-        try:
-            store = ResearchMemoryStore(
-                settings=self._settings,
-                user_id=uid,
-            )
-            chroma_stats = store.get_stats()
-        except Exception as exc:
-            logger.warning(f"ChromaDB get_stats warning: {exc}")
+        if self._use_chroma():
+            try:
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=uid,
+                )
+                chroma_stats = store.get_stats()
+            except Exception as exc:
+                logger.warning(f"ChromaDB get_stats warning: {exc}")
 
         repo_stats = (
             self._repo.get_stats(user_id=uid)
@@ -338,50 +360,52 @@ class ResearchMemoryService:
         out: List[MemoryRecord] = []
         seen_ids = set()
 
-        # 1. Fetch from ChromaDB (contains document chunks and mirrored research memories)
-        try:
-            store = ResearchMemoryStore(
-                settings=self._settings,
-                user_id=user_id,
-                project_id=project_id,
-                session_id=session_id,
-            )
-            chroma_records = store.list_memories(
-                source_type=source_type,
-                project_id=project_id,
-                session_id=session_id,
-                verification_status=verification_status,
-                content_type=content_type,
-                limit=limit,
-            )
-            for item in chroma_records:
-                meta = item.get("metadata", {})
-                rec = self._to_record({
-                    "id": item.get("id", ""),
-                    "user_id": meta.get("user_id", user_id),
-                    "project_id": meta.get("project_id"),
-                    "session_id": meta.get("session_id"),
-                    "source_id": meta.get("source_id") or meta.get("document_id") or meta.get("filename"),
-                    "content_type": meta.get("content_type", "finding"),
-                    "content_text": item.get("content", ""),
-                    "verification_status": meta.get("verification_status", "unverified"),
-                    "confidence": float(meta["confidence"]) if meta.get("confidence") else None,
-                    "chroma_id": item.get("id"),
-                    "metadata": meta,
-                    "created_at": meta.get("created_at"),
-                    "updated_at": meta.get("updated_at"),
-                })
-                out.append(rec)
-                seen_ids.add(rec.id)
-                if rec.chroma_id:
-                    seen_ids.add(rec.chroma_id)
-        except Exception as exc:
-            logger.warning(f"ChromaDB list_memories warning: {exc}")
-
-        # 2. If research memories requested or all, also pull from PostgreSQL repo
-        if self._repo.available and (source_type in {"research", "all", None} or not source_type):
+        # 1. Fetch from ChromaDB when enabled (contains document chunks and mirrored research memories)
+        if self._use_chroma():
             try:
-                pg_records = self._repo.list_memories(
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=user_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                )
+                chroma_records = store.list_memories(
+                    source_type=source_type,
+                    project_id=project_id,
+                    session_id=session_id,
+                    verification_status=verification_status,
+                    content_type=content_type,
+                    limit=limit,
+                )
+                for item in chroma_records:
+                    meta = item.get("metadata", {})
+                    rec = self._to_record({
+                        "id": item.get("id", ""),
+                        "user_id": meta.get("user_id", user_id),
+                        "project_id": meta.get("project_id"),
+                        "session_id": meta.get("session_id"),
+                        "source_id": meta.get("source_id") or meta.get("document_id") or meta.get("filename"),
+                        "content_type": meta.get("content_type", "finding"),
+                        "content_text": item.get("content", ""),
+                        "verification_status": meta.get("verification_status", "unverified"),
+                        "confidence": float(meta["confidence"]) if meta.get("confidence") else None,
+                        "chroma_id": item.get("id"),
+                        "metadata": meta,
+                        "created_at": meta.get("created_at"),
+                        "updated_at": meta.get("updated_at"),
+                    })
+                    out.append(rec)
+                    seen_ids.add(rec.id)
+                    if rec.chroma_id:
+                        seen_ids.add(rec.chroma_id)
+            except Exception as exc:
+                logger.warning(f"ChromaDB list_memories warning: {exc}")
+
+        repo = getattr(self, "_repo", None)
+        # 2. If research memories requested or all, also pull from PostgreSQL repo
+        if repo is not None and repo.available and (source_type in {"research", "all", None} or not source_type):
+            try:
+                pg_records = repo.list_memories(
                     user_id=user_id,
                     project_id=project_id,
                     session_id=session_id,
@@ -467,56 +491,82 @@ class ResearchMemoryService:
         *session_id* when provided). ``verified_only`` excludes
         unverified/contradicted findings.
         """
-        store = ResearchMemoryStore(
-            settings=self._settings,
-            user_id=user_id,
-            project_id=project_id,
-            session_id=session_id,
-        )
-        results = store.search_memories(
-            query=query,
-            k=k,
-            source_type=source_type,
-            content_type=content_type,
-            verification_status="verified" if verified_only else None,
-            project_id=project_id,
-            session_id=session_id,
-            include_unverified=not verified_only,
-        )
-
         records: List[MemoryRecord] = []
-        for item in results:
-            meta = item.get("metadata", {})
-            raw_rec = {
-                "id": meta.get("chroma_id", item.get("id", "")),
-                "user_id": meta.get("user_id", user_id),
-                "project_id": meta.get("project_id", project_id),
-                "session_id": meta.get("session_id", session_id),
-                "source_id": meta.get("source_id"),
-                "content_type": meta.get("content_type", "finding"),
-                "content_text": item.get("content", ""),
-                "verification_status": meta.get("verification_status", "unverified"),
-                "confidence": (
-                    float(meta["confidence"])
-                    if meta.get("confidence")
-                    else None
-                ),
-                "chroma_id": item.get("id"),
-                "metadata_json": meta.get("metadata_json"),
-                "created_at": meta.get("created_at"),
-                "updated_at": meta.get("updated_at"),
-                "deleted": False,
-                "metadata": meta,
-                "filename": meta.get("filename") or meta.get("title"),
-                "document_id": meta.get("document_id"),
-                "page_number": meta.get("page_number"),
-                "chunk_index": meta.get("chunk_index"),
-                "source_type": meta.get("source_type", "document" if meta.get("content_type") == "document_chunk" else "research"),
-            }
-            records.append(self._to_record(raw_rec))
+        if self._use_chroma():
+            try:
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=user_id,
+                    project_id=project_id,
+                    session_id=session_id,
+                )
+                results = store.search_memories(
+                    query=query,
+                    k=k,
+                    source_type=source_type,
+                    content_type=content_type,
+                    verification_status="verified" if verified_only else None,
+                    project_id=project_id,
+                    session_id=session_id,
+                    include_unverified=not verified_only,
+                )
 
-        # Fallback keyword ranking across documents and chunks if semantic search returned 0 items
+                for item in results:
+                    meta = item.get("metadata", {})
+                    raw_rec = {
+                        "id": meta.get("chroma_id", item.get("id", "")),
+                        "user_id": meta.get("user_id", user_id),
+                        "project_id": meta.get("project_id", project_id),
+                        "session_id": meta.get("session_id", session_id),
+                        "source_id": meta.get("source_id"),
+                        "content_type": meta.get("content_type", "finding"),
+                        "content_text": item.get("content", ""),
+                        "verification_status": meta.get("verification_status", "unverified"),
+                        "confidence": (
+                            float(meta["confidence"])
+                            if meta.get("confidence")
+                            else None
+                        ),
+                        "chroma_id": item.get("id"),
+                        "metadata_json": meta.get("metadata_json"),
+                        "created_at": meta.get("created_at"),
+                        "updated_at": meta.get("updated_at"),
+                        "deleted": False,
+                        "metadata": meta,
+                        "filename": meta.get("filename") or meta.get("title"),
+                        "document_id": meta.get("document_id"),
+                        "page_number": meta.get("page_number"),
+                        "chunk_index": meta.get("chunk_index"),
+                        "source_type": meta.get("source_type", "document" if meta.get("content_type") == "document_chunk" else "research"),
+                    }
+                    records.append(self._to_record(raw_rec))
+            except Exception as exc:
+                logger.warning(f"ChromaDB retrieve_memories warning: {exc}")
+
+        # Fallback PostgreSQL keyword ranking across research memories and document chunks
         if not records and query:
+            q_terms = [t.lower() for t in query.split() if len(t) > 2]
+            repo = getattr(self, "_repo", None)
+            if repo is not None and repo.available and source_type in {"research", "all", None}:
+                try:
+                    pg_records = repo.list_memories(
+                        user_id=user_id,
+                        project_id=project_id,
+                        session_id=session_id,
+                        verification_status="verified" if verified_only else None,
+                        content_type=content_type,
+                        limit=max(k * 5, 25),
+                    )
+                    for r in pg_records:
+                        txt = str(r.get("content_text") or r.get("content") or "")
+                        if not q_terms or any(term in txt.lower() for term in q_terms):
+                            records.append(self._to_record(r))
+                            if len(records) >= k:
+                                break
+                except Exception as exc:
+                    logger.warning(f"PostgreSQL memory fallback warning: {exc}")
+
+        if len(records) < k and query and source_type in {"document", "all", None}:
             try:
                 from app.infrastructure.postgres_bridge import list_knowledge_documents, get_document_chunks
                 docs = list_knowledge_documents(user_id, limit=20)

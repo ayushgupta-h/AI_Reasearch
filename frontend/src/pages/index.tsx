@@ -584,6 +584,13 @@ function SessionView({ sessionId }: { sessionId: string }) {
     }
   });
 
+  // Consume pending launch payload once mounted so page refreshes don't spawn duplicate runs.
+  useEffect(() => {
+    try {
+      sessionStorage.removeItem(`pending_research_${sessionId}`);
+    } catch (_) {}
+  }, [sessionId]);
+
   const pendingQuery = pendingMeta?.query ?? null;
   const isActive = Boolean(pendingQuery) || (!!session && ACTIVE_STATUSES.has(String(session.status).toLowerCase()));
   const { events, status, error: streamError, restart } = useResearchStream(sessionId, isActive, pendingQuery, pendingMeta);
