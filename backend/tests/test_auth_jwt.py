@@ -174,3 +174,40 @@ class TestQueryTokenHelper:
         user = user_from_query_token(_token())
         assert user is not None
         assert user["user_id"] == "user-123"
+
+
+class TestHS256RemoteFallback:
+    def test_hs256_falls_back_to_remote_when_secret_missing_and_anon_key_set(self, monkeypatch) -> None:
+        v = SupabaseJWTValidator(
+            TEST_URL,
+            jwt_secret="",
+            jwks_endpoint="",
+            anon_key="test-anon-key",
+        )
+        monkeypatch.setattr(
+            v,
+            "_remote_supabase_verify",
+            lambda _tok: {
+                "sub": "remote-user-1",
+                "email": "remote@example.com",
+                "user_metadata": {},
+                "role": "authenticated",
+                "iss": f"{TEST_URL}/auth/v1",
+                "aud": "authenticated",
+            },
+        )
+        user = v.verify(_token())
+        assert user["user_id"] == "remote-user-1"
+        assert user["email"] == "remote@example.com"
+
+    def test_hs256_rejects_when_remote_fallback_rejects(self, monkeypatch) -> None:
+        v = SupabaseJWTValidator(
+            TEST_URL,
+            jwt_secret="different-secret",
+            jwks_endpoint="",
+            anon_key="test-anon-key",
+        )
+        monkeypatch.setattr(v, "_remote_supabase_verify", lambda _tok: None)
+        with pytest.raises(HTTPException) as excinfo:
+            v.verify(_token())
+        assert excinfo.value.status_code == 401

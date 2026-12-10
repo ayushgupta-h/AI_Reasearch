@@ -338,7 +338,7 @@ function AuthShell({ title, children, footer }: { title: string; children: React
 }
 
 export function LoginPage() {
-  const { user, signIn, signInWithGoogle } = useAuth();
+  const { user, authError, clearAuthError, signIn, signInWithGoogle } = useAuth();
   const toast = useToast();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
@@ -348,11 +348,13 @@ export function LoginPage() {
 
   if (user) return <Navigate to="/app/new" replace />;
 
+  const visibleError = error || authError;
+
   const submit = async (e: FormEvent) => {
-    e.preventDefault(); setError(null); setBusy(true);
-    const { error } = await signIn(email.trim(), password);
+    e.preventDefault(); setError(null); clearAuthError(); setBusy(true);
+    const { error: signInErr } = await signIn(email.trim(), password);
     setBusy(false);
-    if (error) setError(error.message);
+    if (signInErr) setError(signInErr.message);
     else navigate('/app/new', { replace: true });
   };
 
@@ -361,13 +363,13 @@ export function LoginPage() {
       <form onSubmit={submit} className="space-y-3">
         <Input type="email" required placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
         <Input type="password" required placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} />
-        {error && <p className="text-[13px] text-red-400">{error}</p>}
+        {visibleError && <p className="text-[13px] text-red-400">{visibleError}</p>}
         <Button variant="primary" className="w-full" loading={busy} type="submit">Sign in with Email</Button>
       </form>
       <div className="relative my-4 text-center">
         <span className="bg-[#0A0A0A] px-2 text-xs text-[#7A7A7A]">OR</span>
       </div>
-      <Button className="w-full" onClick={() => signInWithGoogle().then(({ error }) => error && toast.push(error.message, 'error'))}>
+      <Button className="w-full" onClick={() => { clearAuthError(); signInWithGoogle().then(({ error: oauthErr }) => oauthErr && toast.push(oauthErr.message, 'error')); }}>
         Continue with Google
       </Button>
       <p className="mt-3 text-center text-xs"><Link className="text-[#7A7A7A] hover:underline" to="/auth/forgot-password">Forgot password?</Link></p>
@@ -376,34 +378,52 @@ export function LoginPage() {
 }
 
 export function SignUpPage() {
-  const { signUp, signInWithGoogle } = useAuth();
+  const { user, signUp, signInWithGoogle } = useAuth();
+  const toast = useToast();
   const navigate = useNavigate();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirm, setConfirm] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirmSent, setConfirmSent] = useState(false);
+
+  if (user) return <Navigate to="/app/new" replace />;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault(); setError(null);
     if (password !== confirm) { setError('Passwords do not match.'); return; }
     setBusy(true);
-    const { error } = await signUp(email.trim(), password);
+    const { error: signUpErr, needsEmailConfirmation } = await signUp(email.trim(), password);
     setBusy(false);
-    if (error) setError(error.message);
-    else navigate('/app/new', { replace: true });
+    if (signUpErr) {
+      setError(signUpErr.message);
+    } else if (needsEmailConfirmation) {
+      setConfirmSent(true);
+    } else {
+      navigate('/app/new', { replace: true });
+    }
   };
 
   return (
     <AuthShell title="Create Quest Account" footer={<>Already registered? <Link className="text-[#FFFFFF] hover:underline" to="/auth/login">Sign in</Link></>}>
-      <form onSubmit={submit} className="space-y-3">
-        <Input type="email" required placeholder="Work Email" value={email} onChange={(e) => setEmail(e.target.value)} />
-        <Input type="password" required placeholder="Password (min 8 chars)" value={password} onChange={(e) => setPassword(e.target.value)} minLength={8} />
-        <Input type="password" required placeholder="Confirm Password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
-        {error && <p className="text-[13px] text-red-400">{error}</p>}
-        <Button variant="primary" className="w-full" loading={busy} type="submit">Create Account</Button>
-      </form>
-      <Button className="mt-3 w-full" onClick={() => signInWithGoogle()}>Sign up with Google</Button>
+      {confirmSent ? (
+        <div className="space-y-3 text-center">
+          <p className="text-sm text-emerald-400">Account created! Please check your email and click the confirmation link to activate your workspace.</p>
+          <Link className="inline-block text-xs text-[#FFFFFF] hover:underline" to="/auth/login">Return to Sign in</Link>
+        </div>
+      ) : (
+        <>
+          <form onSubmit={submit} className="space-y-3">
+            <Input type="email" required placeholder="Work Email" value={email} onChange={(e) => setEmail(e.target.value)} />
+            <Input type="password" required placeholder="Password (min 8 chars)" value={password} onChange={(e) => setPassword(e.target.value)} minLength={8} />
+            <Input type="password" required placeholder="Confirm Password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+            {error && <p className="text-[13px] text-red-400">{error}</p>}
+            <Button variant="primary" className="w-full" loading={busy} type="submit">Create Account</Button>
+          </form>
+          <Button className="mt-3 w-full" onClick={() => signInWithGoogle().then(({ error: oauthErr }) => oauthErr && toast.push(oauthErr.message, 'error'))}>Sign up with Google</Button>
+        </>
+      )}
     </AuthShell>
   );
 }
@@ -413,12 +433,68 @@ export function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
   const [sent, setSent] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   return (
     <AuthShell title="Reset Password" footer={<Link className="text-[#FFFFFF] hover:underline" to="/auth/login">Back to Sign in</Link>}>
       {sent ? <p className="text-center text-sm text-emerald-400">Password reset instructions sent to your email.</p> : (
-        <form onSubmit={async (e) => { e.preventDefault(); setBusy(true); await resetPassword(email.trim()); setBusy(false); setSent(true); }} className="space-y-3">
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            setError(null);
+            setBusy(true);
+            const { error: resetErr } = await resetPassword(email.trim());
+            setBusy(false);
+            if (resetErr) setError(resetErr.message);
+            else setSent(true);
+          }}
+          className="space-y-3"
+        >
           <Input type="email" required placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} />
+          {error && <p className="text-[13px] text-red-400">{error}</p>}
           <Button variant="primary" className="w-full" loading={busy} type="submit">Send Reset Link</Button>
+        </form>
+      )}
+    </AuthShell>
+  );
+}
+
+export function ResetPasswordPage() {
+  const { updatePassword } = useAuth();
+  const navigate = useNavigate();
+  const [password, setPassword] = useState('');
+  const [confirm, setConfirm] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [updated, setUpdated] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    if (password !== confirm) {
+      setError('Passwords do not match.');
+      return;
+    }
+    setBusy(true);
+    const { error: updateErr } = await updatePassword(password);
+    setBusy(false);
+    if (updateErr) {
+      setError(updateErr.message);
+    } else {
+      setUpdated(true);
+      setTimeout(() => navigate('/app/new', { replace: true }), 1200);
+    }
+  };
+
+  return (
+    <AuthShell title="Set New Password" footer={<Link className="text-[#FFFFFF] hover:underline" to="/auth/login">Back to Sign in</Link>}>
+      {updated ? (
+        <p className="text-center text-sm text-emerald-400">Password updated. Redirecting to workspace…</p>
+      ) : (
+        <form onSubmit={submit} className="space-y-3">
+          <Input type="password" required minLength={8} placeholder="New Password (min 8 chars)" value={password} onChange={(e) => setPassword(e.target.value)} />
+          <Input type="password" required minLength={8} placeholder="Confirm New Password" value={confirm} onChange={(e) => setConfirm(e.target.value)} />
+          {error && <p className="text-[13px] text-red-400">{error}</p>}
+          <Button variant="primary" className="w-full" loading={busy} type="submit">Update Password</Button>
         </form>
       )}
     </AuthShell>
@@ -1143,6 +1219,7 @@ export function App() {
           <Route path="/auth/login" element={<LoginPage />} />
           <Route path="/auth/signup" element={<SignUpPage />} />
           <Route path="/auth/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/auth/reset-password" element={<ResetPasswordPage />} />
 
           <Route path="/app" element={<RequireAuth><AppShell /></RequireAuth>}>
             <Route index element={<Navigate to="/app/new" replace />} />

@@ -293,3 +293,21 @@ class TestGroundedDetailedFollowUpChats:
         assert captured_history["history"] is not None
         assert len(captured_history["history"]) == 2
         assert captured_history["history"][0]["content"] == "Which synthesis method scales better?"
+
+    def test_research_run_and_export_accept_detailed_multiline_topics(self) -> None:
+        from app.schemas.requests import ExportRequest, ResearchRunRequest
+
+        long_prompt = (
+            "Find open AI/ML engineering internships in 2026 with strict criteria:\n"
+            "- Location (Bengaluru / Remote India / Global Remote)\n"
+            "- Key Tech Stack & Eligibility\n"
+            "- Direct Application Link (official career page, YC Work at a Startup, Wellfound, or LinkedIn)\n"
+            + ("Include application deadlines, stipend ranges, and verification notes. " * 18)
+        )
+        assert len(long_prompt) > 900
+
+        req = ResearchRunRequest(topic=long_prompt, research_mode="simple")
+        assert len(req.topic) > 900
+
+        exp = ExportRequest(content="# Report\n\nBody text.", topic=long_prompt[:600], format="pdf")
+        assert len(exp.topic or "") == 600

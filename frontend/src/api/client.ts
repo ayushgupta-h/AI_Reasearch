@@ -4,6 +4,7 @@
  */
 
 import { API_BASE } from './endpoints';
+import { supabase } from '../lib/supabase';
 import type { ApiErrorPayload } from './types';
 
 export class ApiError extends Error {
@@ -56,9 +57,55 @@ export function getAccessToken(): string | null {
   return null;
 }
 
+let inflightRefresh: Promise<string | null> | null = null;
+
+function hasStoredRefreshToken(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const active = localStorage.getItem('quest_active_session');
+    if (active) {
+      const parsed = JSON.parse(active);
+      if (parsed?.refresh_token) return true;
+    }
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && (key.startsWith('sb-') || key.includes('supabase.auth.token')) && key.endsWith('-auth-token')) {
+        const item = JSON.parse(localStorage.getItem(key) || '{}');
+        if (item?.refresh_token || item?.currentSession?.refresh_token) return true;
+      }
+    }
+  } catch (_) {}
+  return false;
+}
+
+export async function tryRefreshAccessToken(): Promise<string | null> {
+  if (!hasStoredRefreshToken()) return null;
+  if (!inflightRefresh) {
+    inflightRefresh = supabase.auth
+      .refreshSession()
+      .then(({ data }) => {
+        const nextSession = data?.session;
+        if (nextSession?.access_token) {
+          try {
+            localStorage.setItem('quest_active_session', JSON.stringify(nextSession));
+            localStorage.setItem('quest_access_token', nextSession.access_token);
+          } catch (_) {}
+          return nextSession.access_token;
+        }
+        return null;
+      })
+      .catch(() => null)
+      .finally(() => {
+        inflightRefresh = null;
+      });
+  }
+  return inflightRefresh;
+}
+
 export async function request<T = unknown>(
   path: string,
-  init: RequestInit = {}
+  init: RequestInit = {},
+  _retried = false
 ): Promise<{ data: T; status: number; headers: Headers }> {
   const url = path.startsWith('http') ? path : `${API_BASE}${path}`;
   const headers = new Headers(init.headers || {});
@@ -73,7 +120,16 @@ export async function request<T = unknown>(
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...init, headers });
+  let res = await fetch(url, { ...init, headers });
+
+  if (res.status === 401 && !_retried && token) {
+    const refreshedToken = await tryRefreshAccessToken();
+    if (refreshedToken) {
+      const retryHeaders = new Headers(headers);
+      retryHeaders.set('Authorization', `Bearer ${refreshedToken}`);
+      res = await fetch(url, { ...init, headers: retryHeaders });
+    }
+  }
 
   if (!res.ok) {
     let errPayload: ApiErrorPayload;

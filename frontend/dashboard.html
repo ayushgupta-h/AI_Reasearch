@@ -7,15 +7,43 @@
     (function() {
       var hash = window.location.hash || '';
       var search = window.location.search || '';
-      
-      // If returning with OAuth tokens in hash
+      var searchParams = new URLSearchParams(search);
+      var hashParams = new URLSearchParams(hash.replace(/^#\/?/, ''));
+
+      var err =
+        searchParams.get('error_description') ||
+        searchParams.get('error') ||
+        hashParams.get('error_description') ||
+        hashParams.get('error');
+
+      if (err) {
+        window.location.replace(
+          './index.html?error=' + encodeURIComponent(err) + '#/auth/login'
+        );
+        return;
+      }
+
+      // Preserve PKCE authorization code (?code=...) so AuthProvider exchanges it cleanly
+      var code = searchParams.get('code');
+      if (code) {
+        var nextQuery = '?code=' + encodeURIComponent(code);
+        var flowType = searchParams.get('type') || hashParams.get('type');
+        if (flowType) {
+          nextQuery += '&type=' + encodeURIComponent(flowType);
+        }
+        var targetHash = flowType === 'recovery' ? '#/auth/reset-password' : '#/app/new';
+        window.location.replace('./index.html' + nextQuery + targetHash);
+        return;
+      }
+
+      // Implicit OAuth / Magic Link / Recovery tokens returned in URL hash
       if (hash && hash.indexOf('access_token') !== -1) {
-        var params = new URLSearchParams(hash.replace(/^#\/?/, ''));
-        var accessToken = params.get('access_token');
-        var refreshToken = params.get('refresh_token');
-        var expiresIn = params.get('expires_in');
-        var tokenType = params.get('token_type');
-        
+        var accessToken = hashParams.get('access_token');
+        var refreshToken = hashParams.get('refresh_token');
+        var expiresIn = hashParams.get('expires_in');
+        var tokenType = hashParams.get('token_type');
+        var hashType = hashParams.get('type');
+
         if (accessToken) {
           localStorage.setItem('quest_access_token', accessToken);
           var storageKey = 'sb-vxqalflbzpjkvmtbbqrv-auth-token';
@@ -40,13 +68,17 @@
                 user_metadata: payload.user_metadata || {}
               };
             }
-          } catch(e) {}
+          } catch (e) {}
           localStorage.setItem(storageKey, JSON.stringify(sessionObj));
           localStorage.setItem('quest_active_session', JSON.stringify(sessionObj));
         }
+
+        if (hashType === 'recovery') {
+          window.location.replace('./index.html#/auth/reset-password');
+          return;
+        }
       }
-      
-      // Immediately replace location to new React UI workspace
+
       window.location.replace('./index.html#/app/new');
     })();
   </script>

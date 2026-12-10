@@ -178,19 +178,28 @@ class SupabaseJWTValidator:
         return header.get("alg", "")
 
     def _verify_hs256(self, token: str) -> Dict[str, Any]:
-        if not self._jwt_secret:
-            raise JWTValidationError(detail="HS256 token but no shared secret configured.")
-        try:
-            return jwt.decode(
-                token,
-                self._jwt_secret,
-                algorithms=["HS256"],
-                options={"verify_aud": False, "verify_iss": False},
-            )
-        except jwt.ExpiredSignatureError as e:
-            raise JWTValidationError(detail="Token has expired. Please log in again.") from e
-        except Exception as e:
-            raise JWTValidationError() from e
+        if self._jwt_secret:
+            try:
+                return jwt.decode(
+                    token,
+                    self._jwt_secret,
+                    algorithms=["HS256"],
+                    options={"verify_aud": False, "verify_iss": False},
+                )
+            except jwt.ExpiredSignatureError as e:
+                raise JWTValidationError(detail="Token has expired. Please log in again.") from e
+            except Exception as e:
+                if self._supabase_url and self._anon_key:
+                    remote_payload = self._remote_supabase_verify(token)
+                    if remote_payload:
+                        return remote_payload
+                raise JWTValidationError() from e
+
+        if self._supabase_url and self._anon_key:
+            remote_payload = self._remote_supabase_verify(token)
+            if remote_payload:
+                return remote_payload
+        raise JWTValidationError(detail="HS256 token but no shared secret configured.")
 
     def _remote_supabase_verify(self, token: str) -> Optional[Dict[str, Any]]:
         """Fallback to Supabase Auth API /auth/v1/user if local JWKS check encounters an issue."""

@@ -24,7 +24,15 @@ function copyRecursive(src, dest) {
 // 1. Copy assets to frontend/assets
 copyRecursive(path.join(distDir, 'assets'), path.join(targetDir, 'assets'));
 
-// 2. Read dist/app.html and write to frontend/index.html AND dist/index.html
+// 2. Copy static runtime helpers (dashboard.html, env.js) to frontend/ root for Vercel static serving
+for (const staticFile of ['dashboard.html', 'env.js']) {
+  const srcPath = path.join(distDir, staticFile);
+  if (fs.existsSync(srcPath)) {
+    fs.copyFileSync(srcPath, path.join(targetDir, staticFile));
+  }
+}
+
+// 3. Read dist/app.html and write to frontend/index.html AND dist/index.html
 const appHtmlPath = path.join(distDir, 'app.html');
 if (fs.existsSync(appHtmlPath)) {
   const content = fs.readFileSync(appHtmlPath, 'utf8');

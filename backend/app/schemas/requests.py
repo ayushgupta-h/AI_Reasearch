@@ -34,7 +34,7 @@ class ResearchRunRequest(BaseModel):
         ...,
         validation_alias=AliasChoices("topic", "query", "research_question"),
         min_length=3,
-        max_length=500,
+        max_length=4000,
         description="The research topic or question to investigate.",
         examples=["Impact of large language models on scientific discovery"],
     )
@@ -111,7 +111,7 @@ class ChatRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    message: str = Field(..., min_length=1, max_length=2000)
+    message: str = Field(..., min_length=1, max_length=8000)
     session_id: Optional[str] = Field(None, max_length=128)
     project_id: Optional[str] = Field(None, max_length=128)
     history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=30)
@@ -164,7 +164,7 @@ class ResearchCreateRequest(BaseModel):
     topic: str = Field(
         ...,
         min_length=3,
-        max_length=500,
+        max_length=4000,
         description="Research topic or question to investigate.",
     )
     provider: ProviderName = Field(
@@ -198,7 +198,7 @@ class ResearchUpdateRequest(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    topic: Optional[str] = Field(None, min_length=3, max_length=500)
+    topic: Optional[str] = Field(None, min_length=3, max_length=4000)
     provider: Optional[ProviderName] = None
     status: Optional[SessionStatus] = None
     priority: Optional[ResearchPriority] = None
@@ -227,7 +227,7 @@ class ExportRequest(BaseModel):
         description="Draft markdown content to export.",
     )
     topic: Optional[str] = Field(
-        "Research Report", max_length=200, description="Research topic or report title."
+        "Research Report", max_length=1000, description="Research topic or report title."
     )
     format: ExportFormat = Field("pdf", description="Target format: 'pdf', 'docx', 'md', or 'txt'.")
     citation_style: CitationStyle = Field(

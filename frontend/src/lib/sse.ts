@@ -3,6 +3,7 @@
  */
 
 import { API_BASE } from '../api/endpoints';
+import { tryRefreshAccessToken } from '../api/client';
 
 export interface SSEMessage {
   id?: string;
@@ -20,33 +21,86 @@ export interface StreamSSEOptions {
   onMessage: (msg: SSEMessage) => void;
 }
 
-export async function streamSSE(url: string, options: StreamSSEOptions): Promise<void> {
-  const { token, lastEventId, signal, onMessage, method = 'GET', body } = options;
-
-  let streamEndpoint = url.startsWith('http') ? url : `${API_BASE}${url.startsWith('/') ? '' : '/'}${url}`;
+function buildStreamEndpoint(
+  url: string,
+  token?: string | null,
+  lastEventId?: string | null
+): string {
+  let endpoint = url.startsWith('http') ? url : `${API_BASE}${url.startsWith('/') ? '' : '/'}${url}`;
   const params = new URLSearchParams();
   if (token) params.set('token', token);
   if (lastEventId) params.set('last_event_id', lastEventId);
   const qs = params.toString();
   if (qs) {
-    streamEndpoint += (streamEndpoint.includes('?') ? '&' : '?') + qs;
+    endpoint += (endpoint.includes('?') ? '&' : '?') + qs;
+  }
+  return endpoint;
+}
+
+async function extractSseErrorMessage(res: Response): Promise<string> {
+  try {
+    const rawText = await res.text();
+    if (rawText) {
+      try {
+        const parsed = JSON.parse(rawText) as { detail?: unknown; message?: unknown };
+        if (typeof parsed?.detail === 'string' && parsed.detail.trim()) {
+          return parsed.detail.trim();
+        }
+        if (Array.isArray(parsed?.detail) && parsed.detail.length > 0) {
+          const formatted = parsed.detail
+            .map((entry: any) => {
+              const loc = Array.isArray(entry?.loc) ? String(entry.loc[entry.loc.length - 1] ?? '') : '';
+              const msg = typeof entry?.msg === 'string' ? entry.msg : JSON.stringify(entry);
+              return loc ? `${loc}: ${msg}` : msg;
+            })
+            .filter(Boolean)
+            .join('; ');
+          if (formatted) return formatted;
+        }
+        if (typeof parsed?.message === 'string' && parsed.message.trim()) {
+          return parsed.message.trim();
+        }
+      } catch (_) {
+        if (rawText.trim()) return rawText.trim().slice(0, 300);
+      }
+    }
+  } catch (_) {}
+  return res.statusText || 'Request rejected';
+}
+
+export async function streamSSE(url: string, options: StreamSSEOptions): Promise<void> {
+  const { token, lastEventId, signal, onMessage, method = 'GET', body } = options;
+
+  const serializedBody = body ? JSON.stringify(body) : undefined;
+
+  const doFetch = (activeToken?: string | null) => {
+    const streamEndpoint = buildStreamEndpoint(url, activeToken, lastEventId);
+    const headers = new Headers();
+    if (activeToken) headers.set('Authorization', `Bearer ${activeToken}`);
+    if (lastEventId) headers.set('Last-Event-ID', lastEventId);
+    headers.set('Accept', 'text/event-stream');
+    if (serializedBody) headers.set('Content-Type', 'application/json');
+
+    return fetch(streamEndpoint, {
+      method,
+      headers,
+      body: serializedBody,
+      signal,
+    });
+  };
+
+  let res = await doFetch(token);
+
+  if (res.status === 401 && token) {
+    const refreshedToken = await tryRefreshAccessToken();
+    if (refreshedToken) {
+      res = await doFetch(refreshedToken);
+    }
   }
 
-  const headers = new Headers();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  if (lastEventId) headers.set('Last-Event-ID', lastEventId);
-  headers.set('Accept', 'text/event-stream');
-  if (body) headers.set('Content-Type', 'application/json');
-
-  const res = await fetch(streamEndpoint, {
-    method,
-    headers,
-    body: body ? JSON.stringify(body) : undefined,
-    signal,
-  });
-
   if (!res.ok) {
-    throw new Error(`SSE stream connection failed (${res.status}): ${res.statusText}`);
+    const detail = await extractSseErrorMessage(res);
+    throw new Error(`SSE stream connection failed (${res.status}): ${detail}`);
   }
 
   const reader = res.body?.getReader();
@@ -102,4 +156,3 @@ export async function streamSSE(url: string, options: StreamSSEOptions): Promise
     }
   }
 }
-
