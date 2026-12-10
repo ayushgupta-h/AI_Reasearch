@@ -6,6 +6,7 @@ with support for citation styling (APA, MLA, Harvard), structured tables,
 and rich styling.
 """
 
+import os
 import re
 import sys
 from pathlib import Path
@@ -482,6 +483,19 @@ def _export_txt(markdown_text: str, output_path: Path) -> Path:
 
 # ─── PDF Export (ReportLab fallback with rich tables) ────────────────────────
 
+def _safe_paragraph(text: str, style):
+    """Build a ReportLab Paragraph, falling back to plain escaped text if inline tags fail."""
+    from reportlab.platypus import Paragraph
+
+    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    rich = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    rich = re.sub(r"\*(.+?)\*", r"<i>\1</i>", rich)
+    try:
+        return Paragraph(rich, style)
+    except Exception:
+        return Paragraph(escaped, style)
+
+
 def _build_pdf_table(headers: List[str], rows: List[List[str]], styles):
     from reportlab.platypus import Table, TableStyle, Paragraph
     from reportlab.lib.styles import ParagraphStyle
@@ -507,21 +521,11 @@ def _build_pdf_table(headers: List[str], rows: List[List[str]], styles):
 
     data = []
     if headers:
-        hdr_row = []
-        for h in headers:
-            safe = h.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-            safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-            hdr_row.append(Paragraph(safe, head_style))
+        hdr_row = [_safe_paragraph(h, head_style) for h in headers]
         data.append(hdr_row)
 
     for row in rows:
-        b_row = []
-        for cell in row:
-            safe = cell.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-            safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-            b_row.append(Paragraph(safe, body_style))
+        b_row = [_safe_paragraph(cell, body_style) for cell in row]
         data.append(b_row)
 
     if not data:
@@ -635,39 +639,29 @@ def _export_pdf_reportlab(markdown_text: str, output_path: Path) -> Path:
             continue
 
         if line.startswith("# "):
-            story.append(Paragraph(line[2:], styles["H1Style"]))
+            story.append(_safe_paragraph(line[2:], styles["H1Style"]))
             story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#1a2f5e")))
             story.append(Spacer(1, 0.2*cm))
         elif line.startswith("## "):
             story.append(Spacer(1, 0.25*cm))
-            story.append(Paragraph(line[3:], styles["H2Style"]))
+            story.append(_safe_paragraph(line[3:], styles["H2Style"]))
             story.append(Spacer(1, 0.15*cm))
         elif line.startswith("### "):
             story.append(Spacer(1, 0.2*cm))
-            story.append(Paragraph(line[4:], styles["H3Style"]))
+            story.append(_safe_paragraph(line[4:], styles["H3Style"]))
             story.append(Spacer(1, 0.1*cm))
         elif re.match(r"^-{3,}$", line.strip()) or re.match(r"^={3,}$", line.strip()):
             story.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))
             story.append(Spacer(1, 0.15*cm))
         elif re.match(r"^[\-\*]\s+", line):
-            safe = re.sub(r"^[\-\*]\s+", "", line)
-            safe = safe.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-            safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-            txt = "• " + safe
-            story.append(Paragraph(txt, styles["Normal"]))
+            bullet_text = re.sub(r"^[\-\*]\s+", "", line)
+            story.append(_safe_paragraph("• " + bullet_text, styles["Normal"]))
         elif re.match(r"^\d+\.\s+", line):
-            safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-            safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-            story.append(Paragraph(safe, styles["Normal"]))
+            story.append(_safe_paragraph(line, styles["Normal"]))
         elif line.strip() == "":
             story.append(Spacer(1, 0.2*cm))
         else:
-            safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-            safe = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", safe)
-            safe = re.sub(r"\*(.+?)\*", r"<i>\1</i>", safe)
-            story.append(Paragraph(safe, styles["Normal"]))
+            story.append(_safe_paragraph(line, styles["Normal"]))
 
         i += 1
 
@@ -677,19 +671,24 @@ def _export_pdf_reportlab(markdown_text: str, output_path: Path) -> Path:
 
 def _export_pdf(markdown_text: str, output_path: Path) -> Tuple[Path, str]:
     """
-    Export PDF via ReportLab (or WeasyPrint if available and working).
+    Export PDF via pure-Python ReportLab by default so headless or low-memory
+    containers never hang inside WeasyPrint/Cairo/Pango. Set ENABLE_WEASYPRINT=1
+    to opt into WeasyPrint when desired.
     """
-    try:
-        from weasyprint import HTML, CSS  # type: ignore
-        import markdown as md  # type: ignore
-        body = md.markdown(markdown_text, extensions=["tables", "fenced_code", "toc", "nl2br"])
-        html = f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{body}</body></html>"
-        HTML(string=html).write_pdf(str(output_path))
-        return output_path, "weasyprint"
-    except Exception:
-        # Fall back reliably to ReportLab
-        _export_pdf_reportlab(markdown_text, output_path)
-        return output_path, "reportlab"
+    if os.getenv("ENABLE_WEASYPRINT", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            from weasyprint import HTML  # type: ignore
+            import markdown as md  # type: ignore
+
+            body = md.markdown(markdown_text, extensions=["tables", "fenced_code", "toc", "nl2br"])
+            html = f"<!DOCTYPE html><html><head><meta charset='utf-8'></head><body>{body}</body></html>"
+            HTML(string=html).write_pdf(str(output_path))
+            return output_path, "weasyprint"
+        except Exception:
+            pass
+
+    _export_pdf_reportlab(markdown_text, output_path)
+    return output_path, "reportlab"
 
 
 # ─── Main Exporter Class ─────────────────────────────────────────────────────

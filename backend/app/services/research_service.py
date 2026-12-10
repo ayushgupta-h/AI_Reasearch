@@ -256,65 +256,6 @@ class ResearchService:
             )
             self._register_report(final_state, user_id, research_id, request.topic)
 
-            # Ingest research findings into persistent knowledge base for cross-investigation retrieval
-            if user_id:
-                try:
-                    from app.services.research_memory_service import ResearchMemoryService
-                    mem_svc = ResearchMemoryService()
-                    proj_id = getattr(request, "project_id", None)
-
-                    # 1. Executive Summary / Synthesis Overview
-                    summary = final_state.get("executive_summary") or final_state.get("summary")
-                    if summary and len(summary.strip()) > 40:
-                        mem_svc.store_memory(
-                            user_id=user_id,
-                            content=summary.strip(),
-                            content_type="summary",
-                            verification_status="verified",
-                            project_id=proj_id,
-                            session_id=research_id,
-                            source_id=f"session:{research_id}",
-                        )
-
-                    # 2. Key Verified / Evaluated Claims
-                    claims = final_state.get("claims") or final_state.get("claim_verification_results") or []
-                    for c in claims[:10]:
-                        txt = (c.get("text") or c.get("claim_text") or c.get("conclusion") or "") if isinstance(c, dict) else str(c)
-                        if txt and len(txt) > 20:
-                            v_status = c.get("status") or c.get("verification_status") or "verified" if isinstance(c, dict) else "verified"
-                            conf = c.get("confidence") if isinstance(c, dict) else None
-                            mem_svc.store_memory(
-                                user_id=user_id,
-                                content=txt,
-                                content_type="claim",
-                                verification_status=str(v_status),
-                                confidence=float(conf) if conf is not None else None,
-                                project_id=proj_id,
-                                session_id=research_id,
-                                source_id=f"session:{research_id}",
-                            )
-
-                    # 3. High-credibility Evidence Snippets
-                    evidence_map = final_state.get("evidence_map") or {}
-                    if isinstance(evidence_map, dict):
-                        for claim_id, items in list(evidence_map.items())[:6]:
-                            if isinstance(items, list):
-                                for ev in items[:2]:
-                                    if isinstance(ev, dict) and ev.get("snippet"):
-                                        snip = ev["snippet"].strip()
-                                        if len(snip) > 30:
-                                            mem_svc.store_memory(
-                                                user_id=user_id,
-                                                content=snip,
-                                                content_type="evidence",
-                                                verification_status="verified",
-                                                source_id=ev.get("url") or ev.get("source_id") or f"session:{research_id}",
-                                                project_id=proj_id,
-                                                session_id=research_id,
-                                            )
-                except Exception as exc:
-                    logger.warning(f"Research memory ingestion deferred: {exc}")
-
         duration = round(time.perf_counter() - started, 1)
         critic_score = final_state.get("critic_score")
         revision_count = final_state.get("revision_count", 0)
@@ -361,6 +302,94 @@ class ResearchService:
         self._mark_completed(
             research_id, user_id, final_state.get("status", "completed")
         )
+
+        if not cancel_event.is_set() and user_id:
+            self._schedule_memory_ingestion(
+                final_state=final_state,
+                user_id=user_id,
+                research_id=research_id,
+                project_id=getattr(request, "project_id", None),
+            )
+
+    def _schedule_memory_ingestion(
+        self,
+        *,
+        final_state: Dict[str, Any],
+        user_id: str,
+        research_id: str,
+        project_id: Optional[str],
+    ) -> None:
+        """Ingest verified findings into persistent knowledge memory without blocking SSE delivery."""
+        state_snapshot = dict(final_state)
+
+        def _ingest() -> None:
+            try:
+                from app.services.research_memory_service import ResearchMemoryService
+
+                mem_svc = ResearchMemoryService()
+
+                summary = state_snapshot.get("executive_summary") or state_snapshot.get("summary")
+                if summary and len(str(summary).strip()) > 40:
+                    mem_svc.store_memory(
+                        user_id=user_id,
+                        content=str(summary).strip(),
+                        content_type="summary",
+                        verification_status="verified",
+                        project_id=project_id,
+                        session_id=research_id,
+                        source_id=f"session:{research_id}",
+                    )
+
+                claims = state_snapshot.get("claims") or state_snapshot.get("claim_verification_results") or []
+                for c in claims[:10]:
+                    txt = (
+                        (c.get("text") or c.get("claim_text") or c.get("conclusion") or "")
+                        if isinstance(c, dict)
+                        else str(c)
+                    )
+                    if txt and len(txt) > 20:
+                        v_status = (
+                            c.get("status") or c.get("verification_status") or "verified"
+                            if isinstance(c, dict)
+                            else "verified"
+                        )
+                        conf = c.get("confidence") if isinstance(c, dict) else None
+                        mem_svc.store_memory(
+                            user_id=user_id,
+                            content=txt,
+                            content_type="claim",
+                            verification_status=str(v_status),
+                            confidence=float(conf) if conf is not None else None,
+                            project_id=project_id,
+                            session_id=research_id,
+                            source_id=f"session:{research_id}",
+                        )
+
+                evidence_map = state_snapshot.get("evidence_map") or {}
+                if isinstance(evidence_map, dict):
+                    for _claim_id, items in list(evidence_map.items())[:6]:
+                        if isinstance(items, list):
+                            for ev in items[:2]:
+                                if isinstance(ev, dict) and ev.get("snippet"):
+                                    snip = str(ev["snippet"]).strip()
+                                    if len(snip) > 30:
+                                        mem_svc.store_memory(
+                                            user_id=user_id,
+                                            content=snip,
+                                            content_type="evidence",
+                                            verification_status="verified",
+                                            source_id=ev.get("url") or ev.get("source_id") or f"session:{research_id}",
+                                            project_id=project_id,
+                                            session_id=research_id,
+                                        )
+            except Exception as exc:
+                logger.warning(f"Research memory ingestion deferred: {exc}")
+
+        threading.Thread(
+            target=_ingest,
+            daemon=True,
+            name=f"memory-{research_id[:8]}",
+        ).start()
 
     def _persist(
         self,
@@ -432,6 +461,7 @@ class ResearchService:
             )
 
             last_keepalive = time.monotonic()
+            terminal_emitted = False
             while True:
                 try:
                     item = await loop.run_in_executor(
@@ -439,8 +469,8 @@ class ResearchService:
                     )
                 except queue.Empty:
                     now = time.monotonic()
-                    # Keep proxies from dropping an idle connection (emit every 15s)
-                    if now - last_keepalive >= 15.0:
+                    # Keep proxies from dropping an idle connection (emit every 10s)
+                    if now - last_keepalive >= 10.0:
                         last_keepalive = now
                         yield ": keepalive\n\n"
                     continue
@@ -448,12 +478,18 @@ class ResearchService:
                 last_keepalive = time.monotonic()
 
                 if item is None:
-                    yield build_event("progress", "Pipeline execution complete.")
+                    if not terminal_emitted:
+                        yield build_event(
+                            "error",
+                            "The research pipeline ended unexpectedly before delivering a report.",
+                            data={"error_code": "stream_incomplete", "research_id": research_id},
+                        )
                     break
 
                 event_type, payload = item
 
                 if event_type == "complete":
+                    terminal_emitted = True
                     yield build_event(
                         "complete",
                         "Research report successfully generated.",
@@ -462,6 +498,7 @@ class ResearchService:
                     break
 
                 if event_type == "error":
+                    terminal_emitted = True
                     if isinstance(payload, dict):
                         yield build_event(
                             "error",

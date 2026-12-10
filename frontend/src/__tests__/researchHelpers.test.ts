@@ -143,4 +143,21 @@ describe('report comparison cleaning & general-category normalization', () => {
     expect(sections[0].verdict).toBe('');
     expect(sections[1].verdict).toContain('Scope Difference');
   });
+
+  it('marks prior stages done, strips Rich box borders, and completes all stages when isDone is true', () => {
+    const events: SSEMessage[] = [
+      { event: 'progress', data: { stage: 'strategist', status: 'active', detail: '╭── Query Intake ──╮' } },
+      { event: 'progress', data: { stage: 'search_engine', status: 'active', detail: '│ Querying OpenAlex │' } },
+      { event: 'progress', data: { stage: 'exporter', status: 'active', detail: '───────────────────' } },
+    ];
+
+    const running = deriveStages(events, false);
+    expect(running.map((s) => s.status)).toEqual(['done', 'done', 'active']);
+    expect(running[0].detail).toBe('Query Intake');
+    expect(running[1].detail).toBe('Querying OpenAlex');
+    expect(running[2].detail).toBeUndefined();
+
+    const finished = deriveStages(events, true);
+    expect(finished.every((s) => s.status === 'done')).toBe(true);
+  });
 });

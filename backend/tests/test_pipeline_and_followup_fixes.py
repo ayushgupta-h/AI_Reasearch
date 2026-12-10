@@ -311,3 +311,140 @@ class TestGroundedDetailedFollowUpChats:
 
         exp = ExportRequest(content="# Report\n\nBody text.", topic=long_prompt[:600], format="pdf")
         assert len(exp.topic or "") == 600
+
+
+class TestPipelineHangAndDeliveryFixes:
+    def test_export_pdf_uses_reportlab_by_default_without_weasyprint(self, tmp_path: Path, monkeypatch) -> None:
+        import builtins
+        import report_exporter
+
+        monkeypatch.delenv("ENABLE_WEASYPRINT", raising=False)
+        real_import = builtins.__import__
+
+        def guarded_import(name, *args, **kwargs):
+            if name == "weasyprint":
+                raise AssertionError("weasyprint should not be imported by default")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guarded_import)
+        out_path, engine = report_exporter._export_pdf("# Title\n\nBody with <tag> & **bold** text.", tmp_path / "out.pdf")
+
+        assert engine == "reportlab"
+        assert out_path.is_file()
+        assert out_path.read_bytes()[:4] == b"%PDF"
+
+    def test_exporter_node_completes_without_pdf_or_docx_blocking(self, tmp_path: Path, monkeypatch) -> None:
+        import report_exporter
+        from orchestrator import MultiAgentOrchestrator
+
+        monkeypatch.delenv("EXPORT_BINARY_IN_PIPELINE", raising=False)
+        monkeypatch.setattr(
+            report_exporter,
+            "_export_pdf",
+            MagicMock(side_effect=AssertionError("_export_pdf must not run synchronously inside exporter_node")),
+        )
+        monkeypatch.setattr(
+            report_exporter,
+            "_export_docx",
+            MagicMock(side_effect=AssertionError("_export_docx must not run synchronously inside exporter_node")),
+        )
+
+        orch = MultiAgentOrchestrator.__new__(MultiAgentOrchestrator)
+        orch._publish = MagicMock()
+
+        state = {
+            "topic": "Fast export verification",
+            "report": "# Fast Export Verification\n\nGrounded synthesis.",
+            "output_dir": str(tmp_path),
+            "logs": [],
+            "search_results_raw": [],
+            "source_credibility": [],
+            "contradictions": [],
+            "critic_score": 9,
+            "revision_count": 0,
+            "provider": "gemini",
+        }
+        out = orch.exporter_node(state)
+
+        assert out["status"] == "completed"
+        assert Path(out["saved_report_path"]).is_file()
+        assert not list(tmp_path.glob("*.pdf"))
+        assert not list(tmp_path.glob("*.docx"))
+
+    def test_research_service_emits_complete_even_if_memory_ingestion_blocks(self, tmp_path: Path, monkeypatch) -> None:
+        import queue
+        import threading
+        import time
+        from app.services import research_memory_service
+
+        blocker = threading.Event()
+        called = threading.Event()
+
+        class SlowMemoryService:
+            def store_memory(self, *args, **kwargs):
+                called.set()
+                blocker.wait(timeout=3.0)
+
+        monkeypatch.setattr(research_memory_service, "ResearchMemoryService", SlowMemoryService)
+
+        sessions = MagicMock()
+        executor = MagicMock()
+        executor.execute.return_value = {
+            "status": "completed",
+            "final_report": "# Complete Report\n\nDelivered immediately.",
+            "executive_summary": "Long enough executive summary to trigger background memory ingestion safely.",
+            "search_results_raw": [{"source_id": "s1", "title": "Paper", "url": "https://example.com"}],
+            "claims": [],
+            "logs": [],
+            "critic_score": 9,
+            "revision_count": 0,
+        }
+        svc = ResearchService(settings=_test_settings(tmp_path), sessions=sessions, executor=executor)
+        q_out: "queue.Queue" = queue.Queue()
+        cancel = threading.Event()
+        req = ResearchRunRequest(topic="Non-blocking SSE test", provider="gemini", research_mode="simple")
+
+        started = time.perf_counter()
+        svc.run_blocking(
+            request=req,
+            user_id="user-1",
+            event_queue=q_out,
+            research_id="res-fast-1",
+            cancel_event=cancel,
+        )
+        elapsed = time.perf_counter() - started
+        blocker.set()
+
+        events = []
+        while not q_out.empty():
+            events.append(q_out.get_nowait())
+
+        assert elapsed < 1.5
+        complete_events = [item for item in events if item and item[0] == "complete"]
+        assert len(complete_events) == 1
+        assert complete_events[0][1]["final_report"] == "# Complete Report\n\nDelivered immediately."
+
+    def test_citation_validator_respects_max_urls_and_overall_timeout(self, monkeypatch) -> None:
+        import time
+        from citation_validator import CitationValidator
+
+        validator = CitationValidator(timeout=2.0, max_workers=4, max_urls=3, overall_timeout=0.2)
+
+        def slow_check(url: str):
+            time.sleep(1.5)
+            raise RuntimeError("should have timed out")
+
+        monkeypatch.setattr(validator, "_check_url", slow_check)
+        started = time.perf_counter()
+        report = validator.validate_urls([
+            "https://one.example.com",
+            "https://two.example.com",
+            "https://three.example.com",
+            "https://four.example.com",
+        ])
+        elapsed = time.perf_counter() - started
+
+        assert report.total == 3
+        assert report.verified == 0
+        assert all(r.status_label == "timeout" for r in report.results)
+        assert elapsed < 1.0

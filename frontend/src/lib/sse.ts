@@ -106,6 +106,41 @@ export async function streamSSE(url: string, options: StreamSSEOptions): Promise
   const reader = res.body?.getReader();
   if (!reader) throw new Error('Response body stream is not readable.');
 
+  const dispatchBlock = (block: string) => {
+    const trimmed = block.trim();
+    if (!trimmed || trimmed.startsWith(':')) return; // skip keep-alive comments
+
+    let eventType = 'message';
+    let dataText = '';
+    let eventId: string | undefined;
+
+    for (const line of block.split('\n')) {
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventType = line.slice(6).trim();
+      } else if (line.startsWith('data:')) {
+        dataText += (dataText ? '\n' : '') + line.slice(5).trim();
+      } else if (line.startsWith('id:')) {
+        eventId = line.slice(3).trim();
+      }
+    }
+
+    if (dataText) {
+      let parsedData: Record<string, unknown> = {};
+      try {
+        parsedData = JSON.parse(dataText);
+      } catch (_) {
+        parsedData = { raw: dataText };
+      }
+
+      onMessage({
+        id: eventId,
+        event: eventType,
+        data: parsedData,
+      });
+    }
+  };
+
   const decoder = new TextDecoder();
   let buffer = '';
 
@@ -116,43 +151,22 @@ export async function streamSSE(url: string, options: StreamSSEOptions): Promise
     }
 
     const { done, value } = await reader.read();
-    if (done) break;
-
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split('\n\n');
-    buffer = lines.pop() || '';
-
-    for (const block of lines) {
-      if (!block.trim() || block.startsWith(':')) continue; // skip keep-alive comments
-
-      let eventType = 'message';
-      let dataText = '';
-      let eventId: string | undefined;
-
-      for (const line of block.split('\n')) {
-        if (line.startsWith('event:')) {
-          eventType = line.slice(6).trim();
-        } else if (line.startsWith('data:')) {
-          dataText += (dataText ? '\n' : '') + line.slice(5).trim();
-        } else if (line.startsWith('id:')) {
-          eventId = line.slice(3).trim();
+    if (done) {
+      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      if (buffer.trim()) {
+        for (const block of buffer.split('\n\n')) {
+          dispatchBlock(block);
         }
       }
+      break;
+    }
 
-      if (dataText) {
-        let parsedData: Record<string, unknown> = {};
-        try {
-          parsedData = JSON.parse(dataText);
-        } catch (_) {
-          parsedData = { raw: dataText };
-        }
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+    const blocks = buffer.split('\n\n');
+    buffer = blocks.pop() || '';
 
-        onMessage({
-          id: eventId,
-          event: eventType,
-          data: parsedData,
-        });
-      }
+    for (const block of blocks) {
+      dispatchBlock(block);
     }
   }
 }

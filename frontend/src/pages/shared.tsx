@@ -90,22 +90,24 @@ export function useSessions() {
   });
 }
 
+export async function fetchSessionRecord(sessionId: string): Promise<ResearchSession> {
+  try {
+    const res = await api.get(API.research.session(sessionId));
+    return normalizeSession(res.data);
+  } catch (e) {
+    const listRes = await api.get(API.research.sessions).catch(() => ({ data: [] }));
+    const list = asList<any>(listRes.data);
+    const match = list.find((s) => s.id === sessionId || s.session_id === sessionId || s.research_id === sessionId);
+    if (match) return normalizeSession(match);
+    throw e;
+  }
+}
+
 export function useSession(sessionId?: string) {
   return useQuery<ResearchSession>({
     queryKey: ['session', sessionId],
     enabled: !!sessionId,
-    queryFn: async () => {
-      try {
-        const res = await api.get(API.research.session(sessionId!));
-        return normalizeSession(res.data);
-      } catch (e) {
-        const listRes = await api.get(API.research.sessions).catch(() => ({ data: [] }));
-        const list = asList<any>(listRes.data);
-        const match = list.find((s) => s.id === sessionId || s.session_id === sessionId || s.research_id === sessionId);
-        if (match) return normalizeSession(match);
-        throw e;
-      }
-    },
+    queryFn: () => fetchSessionRecord(sessionId!),
   });
 }
 
@@ -372,8 +374,69 @@ export function useResearchStream(
     setStatus('connecting');
     setError(null);
 
-    const scheduleRetry = () => {
-      if (cancelled || terminalRef.current || initialQuery) return;
+    const checkPersistedCompletion = async (): Promise<'done' | 'error' | 'pending'> => {
+      try {
+        const sess = await fetchSessionRecord(sessionId);
+        const st = String(sess?.status || '').toLowerCase();
+        if (st === 'completed' || Boolean(sess?.report_content)) {
+          return 'done';
+        }
+        if (ERROR_TERMINAL.has(st)) {
+          return 'error';
+        }
+      } catch (_) {
+        // Ignore transient fetch errors while probing DB completion
+      }
+      return 'pending';
+    };
+
+    const recoverOnStreamEnd = async () => {
+      for (let probe = 0; probe < 4; probe++) {
+        if (cancelled || terminalRef.current) return;
+        const outcome = await checkPersistedCompletion();
+        if (cancelled || terminalRef.current) return;
+        if (outcome === 'done') {
+          terminalRef.current = true;
+          setStatus('done');
+          return;
+        }
+        if (outcome === 'error') {
+          terminalRef.current = true;
+          setStatus('error');
+          setError('The research pipeline did not complete.');
+          return;
+        }
+        if (probe < 3) {
+          await new Promise<void>((resolve) => {
+            timerRef.current = window.setTimeout(resolve, 2500);
+          });
+        }
+      }
+      if (!cancelled && !terminalRef.current) {
+        setStatus('error');
+        setError('Live connection ended before the report arrived. Click Reconnect or refresh to check saved results.');
+      }
+    };
+
+    const scheduleRetry = async () => {
+      if (cancelled || terminalRef.current) return;
+      if (initialQuery) {
+        await recoverOnStreamEnd();
+        return;
+      }
+      const outcome = await checkPersistedCompletion();
+      if (cancelled || terminalRef.current) return;
+      if (outcome === 'done') {
+        terminalRef.current = true;
+        setStatus('done');
+        return;
+      }
+      if (outcome === 'error') {
+        terminalRef.current = true;
+        setStatus('error');
+        setError('The research pipeline did not complete.');
+        return;
+      }
       const attempt = ++attemptRef.current;
       if (attempt > MAX_RETRIES) {
         setStatus('error');
@@ -413,12 +476,25 @@ export function useResearchStream(
             if (m.id) lastIdRef.current = m.id;
             attemptRef.current = 0;
             setEvents((prev) => [...prev, m]);
-            const type = String(m.data?.stage ?? m.data?.type ?? m.event ?? '').toLowerCase();
+            const nested =
+              m.data?.data && typeof m.data.data === 'object'
+                ? (m.data.data as Record<string, unknown>)
+                : undefined;
+            const type = String(
+              m.data?.stage ?? m.data?.type ?? nested?.stage ?? nested?.type ?? m.event ?? ''
+            ).toLowerCase();
             const eventName = String(m.event || '').toLowerCase();
             if (ERROR_TERMINAL.has(type) || ERROR_TERMINAL.has(eventName) || m.event === 'error') {
               terminalRef.current = true;
               setStatus('error');
-              setError(String(m.data?.message || m.message || 'The research pipeline encountered an error.'));
+              setError(
+                String(
+                  m.data?.message ||
+                    nested?.message ||
+                    m.message ||
+                    'The research pipeline encountered an error.'
+                )
+              );
               stop();
             } else if (TERMINAL.has(type) || TERMINAL.has(eventName) || m.event === 'complete') {
               terminalRef.current = true;
@@ -429,15 +505,22 @@ export function useResearchStream(
             }
           },
         });
-        scheduleRetry();
+        await scheduleRetry();
       } catch (err: any) {
         if (cancelled || ac.signal.aborted) return;
         if (initialQuery) {
+          const outcome = await checkPersistedCompletion();
+          if (cancelled || terminalRef.current) return;
+          if (outcome === 'done') {
+            terminalRef.current = true;
+            setStatus('done');
+            return;
+          }
           setStatus('error');
           setError(err?.message || 'Research pipeline encountered an error.');
           return;
         }
-        scheduleRetry();
+        await scheduleRetry();
       }
     };
 
@@ -462,47 +545,78 @@ const CANONICAL: Record<string, string> = {
   strategist: 'Research Strategist',
   planner: 'Research Planning',
   plan: 'Research Planning',
+  search_engine: 'Search Engine',
   search: 'Search Execution',
   searching: 'Search Execution',
+  deep_reader: 'Deep Reader',
   reader: 'Deep Web Scraping',
   extraction: 'Source Extraction',
   retrieval: 'Knowledge Retrieval',
   analyst: 'Synthesis & Analysis',
   analysis: 'Synthesis & Analysis',
+  claims: 'Claim Verification',
+  report_writer: 'Report Writer',
   writer: 'Report Drafting',
   writing: 'Report Drafting',
   critic: 'Academic Review & Scoring',
   review: 'Academic Review & Scoring',
   refiner: 'Self-Correction & Refinement',
   refinement: 'Self-Correction & Refinement',
+  citation_validator: 'Citation Validator',
   exporter: 'Report Compilation & Export',
+  multi_format_export: 'Multi Format Export',
 };
 const ORDER = Object.keys(CANONICAL);
 const DONE_WORDS = ['completed', 'complete', 'done', 'success', 'finished'];
 const FAIL_WORDS = ['failed', 'error'];
+const BOX_DRAWING_RE = /[╭╮╰╯│┃─━═┌┐└┘├┤┬┴┼]+/g;
 
-export function deriveStages(events: SSEMessage[]): StageItem[] {
+function cleanStageDetail(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(BOX_DRAWING_RE, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned || undefined;
+}
+
+export function deriveStages(events: SSEMessage[], isDone = false): StageItem[] {
   const map = new Map<string, StageItem>();
+  let streamCompleted = isDone;
   for (const m of events) {
-    const rawAgent = String(m.data?.agent || '').toLowerCase();
-    const rawStage = String(m.data?.stage ?? m.data?.type ?? (rawAgent ? rawAgent : m.event) ?? '').toLowerCase();
+    const nested =
+      m.data?.data && typeof m.data.data === 'object'
+        ? (m.data.data as Record<string, unknown>)
+        : undefined;
+    const rawAgent = String(m.data?.agent || nested?.agent || '').toLowerCase();
+    const rawStage = String(
+      m.data?.stage ?? m.data?.type ?? nested?.stage ?? nested?.type ?? (rawAgent ? rawAgent : m.event) ?? ''
+    ).toLowerCase();
     const key = rawStage.replace(/[\s-]+/g, '_');
+    const eventName = String(m.event || '').toLowerCase();
+    if (eventName === 'complete' && isDone) streamCompleted = true;
     if (!key || key === 'message' || key === 'heartbeat' || key === 'ping' || TERMINAL.has(key)) continue;
-    const status = String(m.data?.status ?? '').toLowerCase();
+    const status = String(m.data?.status ?? nested?.status ?? '').toLowerCase();
     const label = CANONICAL[key] ?? key.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
     const detail =
-      (typeof m.data?.message === 'string' && m.data.message) ||
-      (typeof m.data?.detail === 'string' && m.data.detail) ||
-      (typeof m.data?.percent === 'number' ? `${m.data.percent}%` : undefined) || undefined;
+      cleanStageDetail(m.data?.message) ||
+      cleanStageDetail(m.data?.detail) ||
+      cleanStageDetail(nested?.detail) ||
+      (typeof m.data?.percent === 'number' ? `${m.data.percent}%` : undefined) ||
+      undefined;
     const prev = map.get(key);
     let st: StageItem['status'] = prev?.status ?? 'active';
     if (DONE_WORDS.includes(status)) st = 'done';
     else if (FAIL_WORDS.includes(status)) st = 'failed';
     map.set(key, { key, label, status: st, detail: detail ?? prev?.detail });
   }
-  return [...map.values()].sort((a, b) => {
+  const sorted = [...map.values()].sort((a, b) => {
     const ia = ORDER.indexOf(a.key), ib = ORDER.indexOf(b.key);
     return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+  });
+  return sorted.map((item, idx) => {
+    if (item.status === 'failed') return item;
+    if (streamCompleted || idx < sorted.length - 1) {
+      return { ...item, status: 'done' };
+    }
+    return item;
   });
 }
 

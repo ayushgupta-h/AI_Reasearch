@@ -26,7 +26,11 @@ URLs typically completes in a few seconds.
 import re
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import (
+    ThreadPoolExecutor,
+    TimeoutError as FuturesTimeoutError,
+    as_completed,
+)
 from dataclasses import dataclass, field
 from typing import List, Dict, Optional
 from urllib.parse import urlparse
@@ -123,9 +127,13 @@ class CitationValidator:
         timeout: float = 8.0,
         max_workers: int = 12,
         user_agent: Optional[str] = None,
+        max_urls: Optional[int] = None,
+        overall_timeout: Optional[float] = None,
     ) -> None:
         self.timeout = timeout
         self.max_workers = max_workers
+        self.max_urls = max_urls
+        self.overall_timeout = overall_timeout
         if user_agent:
             self._DEFAULT_HEADERS["User-Agent"] = user_agent
 
@@ -177,9 +185,14 @@ class CitationValidator:
                     stream=True,          # don't download the body
                     allow_redirects=True,
                 )
+                try:
+                    code = resp.status_code
+                finally:
+                    resp.close()
+            else:
+                code = resp.status_code
 
             elapsed_ms = (time.perf_counter() - start) * 1000
-            code = resp.status_code
 
             if 200 <= code < 400:
                 label = "verified"
@@ -229,22 +242,31 @@ class CitationValidator:
 
     def validate_urls(self, urls: List[str]) -> CitationReport:
         """
-        Validate a list of *urls* concurrently.
-
-        Returns a fully populated :class:`CitationReport`.
+        Validate a list of *urls* concurrently, honoring optional URL cap and
+        overall wall-clock timeout so slow hosts cannot stall the pipeline.
         """
         if not urls:
             return CitationReport()
 
-        results: List[CitationResult] = []
+        if self.max_urls is not None and self.max_urls > 0:
+            urls = urls[: self.max_urls]
 
-        with ThreadPoolExecutor(max_workers=min(self.max_workers, len(urls))) as pool:
-            future_map = {pool.submit(self._check_url, url): url for url in urls}
-            for future in as_completed(future_map):
+        results: List[CitationResult] = []
+        pool = ThreadPoolExecutor(max_workers=min(self.max_workers, len(urls)))
+        future_map = {pool.submit(self._check_url, url): url for url in urls}
+        completed_urls: set[str] = set()
+        try:
+            iterator = (
+                as_completed(future_map, timeout=self.overall_timeout)
+                if self.overall_timeout is not None
+                else as_completed(future_map)
+            )
+            for future in iterator:
+                url = future_map[future]
+                completed_urls.add(url)
                 try:
                     results.append(future.result())
                 except Exception as exc:
-                    url = future_map[future]
                     results.append(CitationResult(
                         url=url,
                         domain=self.extract_domain(url),
@@ -253,6 +275,24 @@ class CitationValidator:
                         response_time_ms=None,
                         error_message=str(exc),
                     ))
+        except (FuturesTimeoutError, TimeoutError):
+            for future, url in future_map.items():
+                if url not in completed_urls:
+                    future.cancel()
+                    results.append(CitationResult(
+                        url=url,
+                        domain=self.extract_domain(url),
+                        status_code=None,
+                        status_label="timeout",
+                        response_time_ms=(
+                            round(self.overall_timeout * 1000, 1)
+                            if self.overall_timeout is not None
+                            else None
+                        ),
+                        error_message="Timed out during batch citation check",
+                    ))
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
         verified = sum(1 for r in results if r.is_live)
         return CitationReport(

@@ -607,7 +607,34 @@ function SessionView({ sessionId }: { sessionId: string }) {
   const startedAtRef = useRef(Date.now());
   useEffect(() => { startedAtRef.current = Date.now(); }, [sessionId]);
 
-  const done = status === 'done' || (!!session && String(session.status).toLowerCase() === 'completed');
+  const completeEvt = useMemo(
+    () =>
+      events.slice().reverse().find((e) => {
+        const inner =
+          e.data?.data && typeof e.data.data === 'object'
+            ? (e.data.data as Record<string, unknown>)
+            : undefined;
+        return (
+          e.event === 'complete' ||
+          e.data?.stage === 'complete' ||
+          e.data?.type === 'complete' ||
+          inner?.stage === 'complete' ||
+          inner?.type === 'complete'
+        );
+      }),
+    [events]
+  );
+
+  const completePayload = useMemo<Record<string, any> | undefined>(() => {
+    if (!completeEvt?.data) return undefined;
+    const raw = completeEvt.data as Record<string, any>;
+    return raw?.data && typeof raw.data === 'object' ? (raw.data as Record<string, any>) : raw;
+  }, [completeEvt]);
+
+  const done =
+    status === 'done' ||
+    Boolean(completeEvt) ||
+    (!!session && (String(session.status).toLowerCase() === 'completed' || Boolean(session.report_content)));
 
   useEffect(() => {
     if (pendingQuery) {
@@ -616,30 +643,35 @@ function SessionView({ sessionId }: { sessionId: string }) {
   }, [pendingQuery, qc]);
 
   useEffect(() => {
-    if (status === 'done') {
+    if (!done) return;
+    try {
       sessionStorage.removeItem(`pending_research_${sessionId}`);
+    } catch (_) {}
+    if (pendingMeta) setPendingMeta(null);
+    qc.invalidateQueries({ queryKey: ['session', sessionId] });
+    qc.invalidateQueries({ queryKey: ['sessions'] });
+    qc.invalidateQueries({ queryKey: ['report', sessionId] });
+    qc.invalidateQueries({ queryKey: ['sources', sessionId] });
+    qc.invalidateQueries({ queryKey: ['claims', sessionId] });
+  }, [done, sessionId, qc]);
+
+  // Fallback poll while active in case the SSE stream drops mid-run or a frame is missed.
+  useEffect(() => {
+    if (!isActive || done) return;
+    const timer = window.setInterval(() => {
       qc.invalidateQueries({ queryKey: ['session', sessionId] });
-      qc.invalidateQueries({ queryKey: ['sessions'] });
-      qc.invalidateQueries({ queryKey: ['report', sessionId] });
-      qc.invalidateQueries({ queryKey: ['sources', sessionId] });
-      qc.invalidateQueries({ queryKey: ['claims', sessionId] });
-    }
-  }, [status, sessionId, qc]);
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [isActive, done, sessionId, qc]);
 
   // Extract live report, sources and claims directly from the SSE event stream or session
   const liveReportContent = useMemo<string>(() => {
     if (report?.content) return report.content;
-    const completeEvt = events.slice().reverse().find(
-      (e) => e.event === 'complete' || e.data?.stage === 'complete' || e.data?.type === 'complete'
-    );
-    return String(completeEvt?.data?.report || completeEvt?.data?.final_report || session?.report_content || '');
-  }, [report?.content, events, session?.report_content]);
+    return String(completePayload?.report || completePayload?.final_report || session?.report_content || '');
+  }, [report?.content, completePayload, session?.report_content]);
 
   const liveSources = useMemo<SourceRef[] | undefined>(() => {
-    const completeEvt = events.slice().reverse().find(
-      (e) => e.event === 'complete' || e.data?.stage === 'complete' || e.data?.type === 'complete'
-    );
-    const raw = completeEvt?.data?.sources;
+    const raw = completePayload?.sources;
     if (Array.isArray(raw)) {
       return raw.map((s: any, i: number) => ({
         id: s.source_id || `src-${i + 1}`,
@@ -652,13 +684,10 @@ function SessionView({ sessionId }: { sessionId: string }) {
       }));
     }
     return undefined;
-  }, [events]);
+  }, [completePayload]);
 
   const liveClaims = useMemo<ClaimRecord[] | undefined>(() => {
-    const completeEvt = events.slice().reverse().find(
-      (e) => e.event === 'complete' || e.data?.stage === 'complete' || e.data?.type === 'complete'
-    );
-    const raw = completeEvt?.data?.claims;
+    const raw = completePayload?.claims;
     if (Array.isArray(raw)) {
       return raw.map((c: any, i: number) => ({
         id: c.claim_id || `claim-${i + 1}`,
@@ -673,7 +702,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
       }));
     }
     return undefined;
-  }, [events]);
+  }, [completePayload]);
 
   const activeSources = useMemo<SourceRef[]>(
     () => (sessionSources.length > 0 ? sessionSources : (liveSources ?? session?.sources ?? [])),
@@ -694,7 +723,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
     return () => clearInterval(timer);
   }, [done, report, sessionId, qc]);
 
-  const stages = useMemo(() => deriveStages(events), [events]);
+  const stages = useMemo(() => deriveStages(events, done), [events, done]);
   const approval = useMemo(() => findApprovalRequest(events), [events]);
 
   const displayTitle = session?.title ?? session?.query ?? session?.topic ?? pendingQuery ?? 'Research Investigation';
@@ -758,7 +787,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
               </motion.div>
             )}
 
-            {(isActive || status === 'connecting' || status === 'streaming') && (
+            {(!done && (isActive || status === 'connecting' || status === 'streaming' || status === 'reconnecting' || status === 'error')) && (
               <ProgressTimeline stages={stages} status={status} error={streamError} onRetry={restart} startedAt={startedAtRef.current} />
             )}
 

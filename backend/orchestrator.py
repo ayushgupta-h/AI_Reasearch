@@ -1473,7 +1473,12 @@ class MultiAgentOrchestrator:
             style="bold cyan"
         ))
 
-        validator = CitationValidator(timeout=8.0, max_workers=12)
+        validator = CitationValidator(
+            timeout=4.0,
+            max_workers=12,
+            max_urls=25,
+            overall_timeout=12.0,
+        )
         try:
             citation_report = validator.validate_report(final_report)
             validator.display_report(citation_report)
@@ -1539,17 +1544,25 @@ class MultiAgentOrchestrator:
         with open(filepath, "w", encoding="utf-8") as f:
             f.write(full_document)
 
-        # ── Multi-format export (DOCX + PDF) ─────────────────────────
+        # ── Multi-format export (Markdown + TXT synchronously; PDF/DOCX on demand) ──
+        export_binaries = os.getenv("EXPORT_BINARY_IN_PIPELINE", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         console.print(Panel(
             "[bold white]💾 MULTI-FORMAT EXPORT[/bold white]\n"
-            "[dim]Generating DOCX (Word) and PDF versions of the report...[/dim]",
+            "[dim]Finalizing Markdown report & preparing on-demand PDF/DOCX exports...[/dim]",
             title="[cyan]Document Conversion[/cyan]",
             style="bold cyan"
         ))
 
         # base_path has no extension — exporter appends .docx / .pdf
         base_path = out_dir / f"report_{timestamp}_{slug}"
-        multi_exporter = ReportExporter()
+        multi_exporter = ReportExporter(
+            skip_pdf=not export_binaries,
+            skip_docx=not export_binaries,
+        )
         export_paths = multi_exporter.export_all(
             markdown_text=clean_final_report,
             base_path=base_path,
