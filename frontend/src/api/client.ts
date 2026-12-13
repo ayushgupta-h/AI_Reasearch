@@ -190,47 +190,7 @@ export function streamUrl(sessionId: string): string {
   return `${API_BASE}/research/${sessionId}/events`;
 }
 
-export async function downloadExport(sessionId: string, format: 'markdown' | 'pdf' | 'docx'): Promise<void> {
-  const token = getAccessToken();
-  const headers = new Headers();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-
-  // Resolve the report id for this research session first.
-  // The export endpoint expects a report_id (hex32), not a research session id.
-  let reportId: string | null = null;
-  try {
-    const repRes = await fetch(`${API_BASE}/research/${sessionId}/reports`, {
-      method: 'GET',
-      headers: { ...Object.fromEntries(headers.entries()), 'Content-Type': 'application/json' },
-    });
-    if (repRes.ok) {
-      const repJson = await repRes.json();
-      const reports = repJson?.reports ?? repJson ?? [];
-      const first = Array.isArray(reports) ? reports[0] : reports;
-      reportId = first?.id ?? first?.report_id ?? null;
-    }
-  } catch (_) {
-    // ignore lookup errors; fall back below
-  }
-
-  const res = await fetch(`${API_BASE}/reports/${reportId ?? sessionId}/export`, {
-    method: 'POST',
-    headers: {
-      ...Object.fromEntries(headers.entries()),
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({ format: format === 'markdown' ? 'md' : format }),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Export download failed (${res.status}): ${res.statusText}`);
-  }
-
-  const blob = await res.blob();
-  const disposition = res.headers.get('Content-Disposition') || '';
-  const match = disposition.match(/filename="?([^"]+)"?/);
-  const filename = match ? match[1] : `research-${sessionId}.${format === 'markdown' ? 'md' : format}`;
-
+function triggerBlobDownload(blob: Blob, filename: string): void {
   const downloadUrl = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = downloadUrl;
@@ -238,39 +198,139 @@ export async function downloadExport(sessionId: string, format: 'markdown' | 'pd
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(downloadUrl);
+  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+}
+
+async function fetchWithAuthRetry(url: string, init: RequestInit): Promise<Response> {
+  const send = (token: string | null) => {
+    const headers = new Headers(init.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    return fetch(url, { ...init, headers });
+  };
+
+  let res = await send(getAccessToken());
+  if (res.status === 401) {
+    const refreshed = await tryRefreshAccessToken();
+    if (refreshed) {
+      res = await send(refreshed);
+    }
+  }
+  return res;
+}
+
+async function extractFetchError(res: Response, fallbackPrefix: string): Promise<string> {
+  try {
+    const text = await res.text();
+    if (text) {
+      try {
+        const parsed = JSON.parse(text) as { detail?: unknown; message?: unknown };
+        if (typeof parsed.detail === 'string' && parsed.detail.trim()) {
+          return parsed.detail.trim();
+        }
+        if (typeof parsed.message === 'string' && parsed.message.trim()) {
+          return parsed.message.trim();
+        }
+      } catch (_) {
+        if (text.trim()) return text.trim().slice(0, 240);
+      }
+    }
+  } catch (_) {}
+  return `${fallbackPrefix} (${res.status}): ${res.statusText || 'Request failed'}`;
+}
+
+export interface DownloadExportOptions {
+  content?: string;
+  topic?: string;
+  citationStyle?: 'apa' | 'mla' | 'harvard';
+}
+
+export async function downloadExport(
+  sessionId: string,
+  format: 'markdown' | 'pdf' | 'docx',
+  options?: DownloadExportOptions
+): Promise<void> {
+  const fmt = format === 'markdown' ? 'md' : format;
+  const payload = {
+    format: fmt,
+    citation_style: options?.citationStyle ?? 'apa',
+    ...(options?.content ? { content: options.content } : {}),
+    ...(options?.topic ? { topic: options.topic } : {}),
+  };
+
+  // Prefer the PostgreSQL-backed session export route (works across container restarts
+  // and accepts both 32-hex IDs and hyphenated UUIDs).
+  let res = await fetchWithAuthRetry(
+    `${API_BASE}/sessions/${encodeURIComponent(sessionId)}/export`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }
+  );
+
+  // Legacy fallback: resolve report_id if session export is unavailable
+  if (!res.ok && res.status === 404 && !options?.content) {
+    let reportId: string | null = null;
+    try {
+      const repRes = await fetchWithAuthRetry(`${API_BASE}/research/${encodeURIComponent(sessionId)}/reports`, {
+        method: 'GET',
+        headers: { 'Content-Type': 'application/json' },
+      });
+      if (repRes.ok) {
+        const repJson = await repRes.json();
+        const reports = repJson?.reports ?? repJson ?? [];
+        const first = Array.isArray(reports) ? reports[0] : reports;
+        reportId = first?.id ?? first?.report_id ?? null;
+      }
+    } catch (_) {}
+
+    if (reportId) {
+      res = await fetchWithAuthRetry(
+        `${API_BASE}/reports/${encodeURIComponent(reportId)}/export`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ format: fmt, citation_style: options?.citationStyle ?? 'apa' }),
+        }
+      );
+    }
+  }
+
+  if (!res.ok) {
+    throw new Error(await extractFetchError(res, 'Export download failed'));
+  }
+
+  const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('Export returned an empty file.');
+  }
+  const disposition = res.headers.get('Content-Disposition') || '';
+  const match = disposition.match(/filename="?([^"]+)"?/);
+  const filename = match ? match[1] : `research-${sessionId.slice(0, 12)}.${fmt}`;
+  triggerBlobDownload(blob, filename);
 }
 
 export async function downloadComparisonExport(
   comparisonId: string,
   format: 'markdown' | 'pdf' | 'docx'
 ): Promise<void> {
-  const token = getAccessToken();
-  const headers = new Headers();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-
   const fmt = format === 'markdown' ? 'md' : format;
-  const res = await fetch(`${API_BASE}/report-comparisons/${comparisonId}/export?format=${encodeURIComponent(fmt)}`, {
-    method: 'GET',
-    headers,
-  });
+  const res = await fetchWithAuthRetry(
+    `${API_BASE}/report-comparisons/${encodeURIComponent(comparisonId)}/export?format=${encodeURIComponent(fmt)}`,
+    { method: 'GET' }
+  );
 
   if (!res.ok) {
-    throw new Error(`Comparison export failed (${res.status}): ${res.statusText}`);
+    throw new Error(await extractFetchError(res, 'Comparison export failed'));
   }
 
   const blob = await res.blob();
+  if (!blob || blob.size === 0) {
+    throw new Error('Comparison export returned an empty file.');
+  }
   const disposition = res.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^"]+)"?/);
   const filename = match ? match[1] : `comparison_${comparisonId.slice(0, 8)}.${fmt}`;
-
-  const downloadUrl = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = downloadUrl;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(downloadUrl);
+  triggerBlobDownload(blob, filename);
 }
 

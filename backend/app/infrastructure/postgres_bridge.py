@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sqlite3
 import threading
 from datetime import datetime, timezone
@@ -30,6 +31,8 @@ _SCHEMA_INITIALIZED = False
 
 def _get_engine():
     try:
+        if os.getenv("APP_ENV", "").strip().lower() == "test" and os.getenv("RUN_INTEGRATION_TESTS") != "1":
+            return None
         from app.database.session import get_engine
         return get_engine()
     except Exception as exc:
@@ -464,7 +467,7 @@ def get_session_by_id(session_id: str, user_id: Optional[str] = None) -> Optiona
             sql = "SELECT * FROM app_sessions WHERE session_id = :sid"
             params: Dict[str, Any] = {"sid": sid}
             if user_id:
-                sql += " AND (user_id = :uid OR user_id IS NULL)"
+                sql += " AND user_id = :uid"
                 params["uid"] = user_id
             with engine.connect() as conn:
                 row = conn.execute(text(sql), params).mappings().first()
@@ -476,7 +479,7 @@ def get_session_by_id(session_id: str, user_id: Optional[str] = None) -> Optiona
     if sid in _LOCAL_SAVED_SESSIONS:
         rec = _LOCAL_SAVED_SESSIONS[sid]
         rec_uid = rec.get("user_id")
-        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("test-user", "anonymous"):
+        if user_id and rec_uid != user_id:
             return None
         return dict(rec)
 
@@ -493,7 +496,7 @@ def get_all_sessions_from_postgres(user_id: Optional[str] = None) -> List[Dict[s
         sql = "SELECT * FROM app_sessions"
         params: Dict[str, Any] = {}
         if user_id:
-            sql += " WHERE (user_id = :uid OR user_id IS NULL)"
+            sql += " WHERE user_id = :uid"
             params["uid"] = user_id
         sql += " ORDER BY timestamp DESC"
         with engine.connect() as conn:

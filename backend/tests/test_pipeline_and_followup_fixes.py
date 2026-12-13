@@ -777,3 +777,175 @@ class TestLowRamProductionSafeguards:
         assert len(pages) == 1
         assert pages[0].success is True
         assert len(pages[0].content) <= 1024
+
+
+class TestHistoryIsolationAndAcademicExports:
+    def test_session_queries_strictly_isolate_new_users_from_null_and_test_rows(self, monkeypatch) -> None:
+        from app.infrastructure import postgres_bridge
+        from session_manager import SessionManager
+
+        captured_sql: list[str] = []
+
+        class _FakeResult:
+            def mappings(self):
+                return self
+
+            def fetchall(self):
+                return []
+
+            def first(self):
+                return None
+
+        class _FakeConn:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, stmt, params=None):
+                captured_sql.append(str(stmt))
+                return _FakeResult()
+
+        class _FakeEngine:
+            def connect(self):
+                return _FakeConn()
+
+            def begin(self):
+                return _FakeConn()
+
+        monkeypatch.setattr(postgres_bridge, "_SCHEMA_INITIALIZED", True)
+        monkeypatch.setattr(postgres_bridge, "_get_engine", lambda: _FakeEngine())
+
+        assert postgres_bridge.get_all_sessions_from_postgres(user_id="new-user-123") == []
+        assert postgres_bridge.get_session_by_id("sess-1", user_id="new-user-123") is None
+        assert captured_sql
+        for sql in captured_sql:
+            assert "IS NULL" not in sql.upper()
+            assert "user_id = :uid" in sql
+
+        sm = SessionManager.__new__(SessionManager)
+        assert sm._format_single_session({"session_id": "s1", "user_id": None}, user_id="new-user-123") is None
+        assert sm._format_single_session({"session_id": "s1", "user_id": "test-user"}, user_id="new-user-123") is None
+        assert sm._format_single_session({"session_id": "s1", "user_id": "anonymous"}, user_id="new-user-123") is None
+        assert sm._format_single_session({"session_id": "s1", "user_id": "other-user"}, user_id="new-user-123") is None
+        assert sm._format_single_session({"session_id": "s1", "user_id": "new-user-123"}, user_id="new-user-123") is not None
+
+    def test_session_export_endpoint_and_report_fallback_work_without_sqlite_report(self, tmp_path: Path, monkeypatch) -> None:
+        from app.infrastructure import postgres_bridge
+        from app.schemas.report_management import ReportExportRequest
+        from app.services.container import get_report_service, get_session_service
+        from app.services.report_management_service import ReportManagementService
+        from app.services.report_service import ReportService
+        from app.repositories.reports import ReportRepository
+        from app.infrastructure.local_storage import LocalObjectStorage
+        from app.infrastructure.sqlite_database import SQLiteDatabase
+
+        settings = _test_settings(tmp_path)
+        app = create_app(settings)
+        owner = "user-export-123"
+        hyphen_sid = "11111111-2222-3333-4444-555555555555"
+
+        fake_session = {
+            "session_id": hyphen_sid,
+            "user_id": owner,
+            "topic": "DNA and RNA Structural Differences",
+            "timestamp": "2026-12-13T10:00:00",
+            "critic_score": 9,
+            "sources_count": 12,
+            "citations_verified": 8,
+            "citations_total": 9,
+            "status": "completed",
+            "report_content": (
+                "# DNA and RNA Structural Differences\n\n"
+                "## Abstract\n\n"
+                "DNA stores genetic blueprints with deoxyribose, whereas RNA uses ribose [1].\n\n"
+                "## References\n\n"
+                "1. [Nature Molecular Biology](https://example.org/dna?view=full&id=7)\n"
+            ),
+        }
+
+        fake_session_svc = MagicMock()
+        fake_session_svc.get_session.side_effect = (
+            lambda sid, user_id=None: fake_session if (sid == hyphen_sid and user_id == owner) else None
+        )
+        app.dependency_overrides[get_current_user] = lambda: {"user_id": owner}
+        app.dependency_overrides[get_session_service] = lambda: fake_session_svc
+        app.dependency_overrides[get_report_service] = lambda: ReportService(settings, fake_session_svc)
+
+        client = TestClient(app)
+        for fmt, magic in (("pdf", b"%PDF"), ("docx", b"PK"), ("md", b"# ")):
+            res = client.post(
+                f"/sessions/{hyphen_sid}/export",
+                json={"format": fmt, "citation_style": "apa"},
+            )
+            assert res.status_code == 200, res.text
+            assert magic in res.content[:64]
+
+        # Also verify ReportManagementService.export_report falls back to PostgreSQL when SQLite repo is empty
+        monkeypatch.setattr(
+            postgres_bridge,
+            "get_session_by_id",
+            lambda rid, user_id=None: fake_session if (rid == hyphen_sid and user_id == owner) else None,
+        )
+        db = SQLiteDatabase(settings.sessions_db_path)
+        repo = ReportRepository(db)
+        rm = ReportManagementService(
+            repository=repo,
+            storage=LocalObjectStorage(settings.reports_dir),
+            exporter=ReportService(settings, fake_session_svc),
+        )
+        path, fname, _mt = rm.export_report(hyphen_sid, owner, ReportExportRequest(format="pdf"))
+        assert path.is_file()
+        assert path.read_bytes()[:4] == b"%PDF"
+
+    def test_academic_paper_pdf_and_docx_rendering(self, tmp_path: Path) -> None:
+        import zipfile
+        from report_exporter import ReportExporter
+
+        academic_md = """---
+title: "Comparative Analysis of DNA & RNA Secondary Structures"
+generated_at: "2026-12-13T10:00:00"
+critic_score: 9/10
+sources_analyzed: 14
+citations_verified: 6
+citations_checked: 6
+---
+
+# Comparative Analysis of DNA & RNA Secondary Structures
+
+## Abstract
+
+Deoxyribonucleic acid (**DNA**) and ribonucleic acid (**RNA**) carry *distinct* sugar backbones [1].
+
+## Experimental Evidence
+
+> RNA hydrolysis accelerates under alkaline conditions due to the reactive 2'-hydroxyl group [2].
+
+| Molecule | Sugar | Typical Strandedness | Link |
+| --- | --- | --- | --- |
+| DNA | Deoxyribose | Double-stranded | [Ref A](https://example.org/dna?a=1&b=2) |
+| RNA | Ribose | Single-stranded | [Ref B](https://example.org/rna?x=3&y=4) |
+
+## References
+
+1. [Watson & Crick Study](https://example.org/paper1?id=1&ref=wc)
+2. [Alkaline Hydrolysis Kinetics](https://example.org/paper2?id=2&ref=hk)
+"""
+        exporter = ReportExporter()
+        pdf_path = exporter.export_single(academic_md, "pdf", tmp_path / "paper.pdf")
+        docx_path = exporter.export_single(academic_md, "docx", tmp_path / "paper.docx")
+
+        pdf_bytes = pdf_path.read_bytes()
+        assert pdf_bytes[:4] == b"%PDF"
+        assert len(pdf_bytes) > 2000
+
+        with zipfile.ZipFile(docx_path) as zf:
+            names = set(zf.namelist())
+            assert "word/document.xml" in names
+            assert any(n.startswith("word/header") for n in names)
+            assert any(n.startswith("word/footer") for n in names)
+            doc_xml = zf.read("word/document.xml").decode("utf-8", errors="ignore")
+            assert "RESEARCH PAPER" in doc_xml
+            assert "Comparative Analysis of DNA &amp; RNA Secondary Structures" in doc_xml
+            assert "Document Metadata" not in doc_xml

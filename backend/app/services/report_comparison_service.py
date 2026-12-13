@@ -843,23 +843,40 @@ Produce a structured comparative analysis as a JSON object with this exact schem
         if clean_fmt == "markdown":
             clean_fmt = "md"
 
-        # Build clean Markdown document
+        # Build clean academic paper Markdown document
+        title_clean = str(comp.get("title") or "Comparative Research Analysis").replace('"', "'")
+        created = str(comp.get("created_at") or "").strip()
+        rep_a = str(comp.get("report_a_title") or "Report A")
+        rep_b = str(comp.get("report_b_title") or "Report B")
         md_lines = [
-            f"# {comp['title']}\n",
-            f"**Generated:** {comp.get('created_at', '')}\n",
-            f"**Report A:** {comp.get('report_a_title')} ({comp.get('report_a_type')})\n",
-            f"**Report B:** {comp.get('report_b_title')} ({comp.get('report_b_type')})\n\n",
+            "---",
+            f'title: "{title_clean}"',
+            f'generated_at: "{created}"' if created else 'generated_at: ""',
+            "---",
+            "",
+            f"# {title_clean}\n",
+            f"**Comparative Scope:** *{rep_a}* ({comp.get('report_a_type', 'document')}) vs. *{rep_b}* ({comp.get('report_b_type', 'document')})\n\n",
             "## Executive Comparison Summary\n",
             f"{comp.get('analysis_json', {}).get('executive_summary', 'Comprehensive cross-report comparison.')}\n\n",
-            "## Dimension-by-Dimension Analysis\n",
+            "## Comparative Cross-Examination\n",
         ]
 
         dims = comp.get("sections_json") or comp.get("analysis_json", {}).get("dimensions", [])
         for d in dims:
-            md_lines.append(f"### {d.get('title', 'Dimension')}\n")
-            md_lines.append(f"- **Report A:** {d.get('report_a_content', '')}\n")
-            md_lines.append(f"- **Report B:** {d.get('report_b_content', '')}\n")
-            md_lines.append(f"- **Verdict:** {d.get('comparison_verdict', '')} *({d.get('status', '').replace('_', ' ').title()})*\n\n")
+            a_txt = str(d.get("report_a_content", "") or "").strip()
+            b_txt = str(d.get("report_b_content", "") or "").strip()
+            v_txt = str(d.get("comparison_verdict", "") or "").strip()
+            if a_txt.startswith("Not specified") and b_txt.startswith("Not specified") and not v_txt:
+                continue
+            md_lines.append(f"### {d.get('title', 'Analytical Dimension')}\n")
+            if a_txt:
+                md_lines.append(f"- **Report A ({rep_a}):** {a_txt}\n")
+            if b_txt:
+                md_lines.append(f"- **Report B ({rep_b}):** {b_txt}\n")
+            if v_txt:
+                status_label = str(d.get("status", "") or "").replace("_", " ").title()
+                suffix = f" *({status_label})*" if status_label else ""
+                md_lines.append(f"- **Comparative Assessment:** {v_txt}{suffix}\n\n")
 
         diffs = comp.get("differences_json") or comp.get("analysis_json", {}).get("key_differences", [])
         if diffs:

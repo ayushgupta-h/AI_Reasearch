@@ -335,7 +335,7 @@ class SessionManager:
 
     def _format_single_session(self, rec: Dict[str, Any], user_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
         rec_uid = rec.get("user_id")
-        if user_id and rec_uid and rec_uid != user_id and rec_uid not in ("test-user", "anonymous"):
+        if user_id and rec_uid != user_id:
             return None
 
         # Parse sources, claims, and contradictions JSON
@@ -387,11 +387,11 @@ class SessionManager:
         """Return all sessions ordered newest-first. Reads from PostgreSQL primary when available."""
         # 1. Query PostgreSQL primary first
         try:
-            from app.infrastructure.postgres_bridge import get_all_sessions_from_postgres
-            pg_rows = get_all_sessions_from_postgres(user_id=user_id)
-            if pg_rows:
+            from app.infrastructure.postgres_bridge import _get_engine, get_all_sessions_from_postgres
+            if _get_engine() is not None:
+                pg_rows = get_all_sessions_from_postgres(user_id=user_id)
                 return self._format_session_rows(pg_rows)
-        except Exception as exc:
+        except Exception:
             pass
 
         # 2. Fall back to SQLite local database

@@ -149,11 +149,69 @@ def _parse_markdown_table(lines: List[str]) -> Tuple[List[str], List[List[str]]]
     return headers, rows
 
 
+# ─── Frontmatter & Academic Paper Metadata Helper ───────────────────────────
+
+def _extract_frontmatter_and_title(markdown_text: str) -> Tuple[Dict[str, str], str, str]:
+    """Separate optional YAML frontmatter and leading H1 into ``(meta, title, body_md)``."""
+    lines = markdown_text.replace("\r\n", "\n").splitlines()
+    meta: Dict[str, str] = {}
+    idx = 0
+
+    if lines and lines[0].strip() == "---":
+        idx = 1
+        while idx < len(lines):
+            cur = lines[idx]
+            idx += 1
+            if cur.strip() == "---":
+                break
+            if ":" in cur:
+                k, _, v = cur.partition(":")
+                meta[k.strip().lower()] = v.strip().strip('"').strip("'")
+
+    # Skip blank lines before checking for a leading # Title
+    while idx < len(lines) and not lines[idx].strip():
+        idx += 1
+
+    title = meta.get("title", "").strip()
+    if idx < len(lines) and lines[idx].startswith("# "):
+        h1_title = lines[idx][2:].strip()
+        if not title:
+            title = h1_title
+        idx += 1
+        while idx < len(lines) and not lines[idx].strip():
+            idx += 1
+
+    if not title:
+        title = "Synthesized Research Paper"
+
+    body_md = "\n".join(lines[idx:])
+    return meta, title, body_md
+
+
+def _format_paper_subtitle(meta: Dict[str, str]) -> str:
+    """Build a concise academic byline/metadata summary from frontmatter fields."""
+    parts: List[str] = ["Quest Research AI"]
+    gen_at = meta.get("generated_at", "").strip()
+    if gen_at:
+        parts.append(gen_at[:10])
+    src_cnt = meta.get("sources_analyzed", "").strip()
+    if src_cnt and src_cnt != "0":
+        parts.append(f"{src_cnt} Sources Analyzed")
+    c_ver = meta.get("citations_verified", "").strip()
+    c_chk = meta.get("citations_checked", "").strip()
+    if c_ver and c_chk and c_chk != "0":
+        parts.append(f"Citations Verified: {c_ver}/{c_chk}")
+    score = meta.get("critic_score", "").strip()
+    if score and not score.startswith("N/A"):
+        parts.append(f"Review Score: {score}")
+    return "   |   ".join(parts)
+
+
 # ─── DOCX Export ─────────────────────────────────────────────────────────────
 
 def _export_docx(markdown_text: str, output_path: Path) -> Path:
     """
-    Convert *markdown_text* to a styled .docx file at *output_path*.
+    Convert *markdown_text* into an academic research-paper styled .docx at *output_path*.
     """
     from docx import Document
     from docx.shared import Pt, RGBColor, Inches
@@ -162,63 +220,225 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
     from docx.oxml.ns import qn
     from docx.oxml import OxmlElement
 
+    meta, paper_title, body_md = _extract_frontmatter_and_title(markdown_text)
+    subtitle_line = _format_paper_subtitle(meta)
+
     doc = Document()
 
-    # ── Page margins ──────────────────────────────────────────────
+    # ── Academic typography defaults ───────────────────────────────
+    normal_style = doc.styles["Normal"]
+    normal_style.font.name = "Georgia"
+    normal_style.font.size = Pt(10.5)
+    normal_style.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
+    normal_style.paragraph_format.line_spacing = 1.18
+    normal_style.paragraph_format.space_after = Pt(5)
+
+    # ── Page margins + running headers/footers (Pages 2+) ──────────
+    def _append_field(run, field_name: str) -> None:
+        fldChar1 = OxmlElement("w:fldChar")
+        fldChar1.set(qn("w:fldCharType"), "begin")
+        instrText = OxmlElement("w:instrText")
+        instrText.set(qn("xml:space"), "preserve")
+        instrText.text = f" {field_name} "
+        fldChar2 = OxmlElement("w:fldChar")
+        fldChar2.set(qn("w:fldCharType"), "separate")
+        fldChar3 = OxmlElement("w:fldChar")
+        fldChar3.set(qn("w:fldCharType"), "end")
+        run._r.append(fldChar1)
+        run._r.append(instrText)
+        run._r.append(fldChar2)
+        run._r.append(fldChar3)
+
+    short_header = (paper_title[:62] + "...") if len(paper_title) > 65 else paper_title
     for section in doc.sections:
-        section.top_margin = Inches(1)
-        section.bottom_margin = Inches(1)
-        section.left_margin = Inches(1.2)
-        section.right_margin = Inches(1.2)
+        section.top_margin = Inches(0.95)
+        section.bottom_margin = Inches(0.95)
+        section.left_margin = Inches(1.0)
+        section.right_margin = Inches(1.0)
+        section.different_first_page_header_footer = True
+
+        # Pages 2+ header
+        hdr = section.header
+        hp = hdr.paragraphs[0]
+        hp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+        hr = hp.add_run(f"{short_header}   |   Quest Research Paper")
+        hr.font.name = "Georgia"
+        hr.font.size = Pt(8.5)
+        hr.font.italic = True
+        hr.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+
+        # Page 1 and Pages 2+ footers with dynamic page number
+        for ftr in (section.first_page_footer, section.footer):
+            fp = ftr.paragraphs[0]
+            fp.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+            fr1 = fp.add_run("Quest Research AI   ·   Page ")
+            fr1.font.name = "Georgia"
+            fr1.font.size = Pt(8.5)
+            fr1.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+            fr_num = fp.add_run()
+            fr_num.font.name = "Georgia"
+            fr_num.font.size = Pt(8.5)
+            fr_num.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+            _append_field(fr_num, "PAGE")
+            fr2 = fp.add_run(" of ")
+            fr2.font.name = "Georgia"
+            fr2.font.size = Pt(8.5)
+            fr2.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+            fr_tot = fp.add_run()
+            fr_tot.font.name = "Georgia"
+            fr_tot.font.size = Pt(8.5)
+            fr_tot.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+            _append_field(fr_tot, "NUMPAGES")
 
     # ── Custom style helpers ──────────────────────────────────────
-    def _add_heading(text: str, level: int) -> None:
-        doc.add_heading(text.strip(), level=level)
+    def _set_para_border(p, *, left_hex: Optional[str] = None, bottom_hex: Optional[str] = None, fill_hex: Optional[str] = None) -> None:
+        pPr = p._p.get_or_add_pPr()
+        if left_hex or bottom_hex:
+            pBdr = OxmlElement("w:pBdr")
+            if left_hex:
+                left = OxmlElement("w:left")
+                left.set(qn("w:val"), "single")
+                left.set(qn("w:sz"), "18")
+                left.set(qn("w:space"), "10")
+                left.set(qn("w:color"), left_hex)
+                pBdr.append(left)
+            if bottom_hex:
+                bot = OxmlElement("w:bottom")
+                bot.set(qn("w:val"), "single")
+                bot.set(qn("w:sz"), "8")
+                bot.set(qn("w:space"), "4")
+                bot.set(qn("w:color"), bottom_hex)
+                pBdr.append(bot)
+            pPr.append(pBdr)
+        if fill_hex:
+            shd = OxmlElement("w:shd")
+            shd.set(qn("w:val"), "clear")
+            shd.set(qn("w:color"), "auto")
+            shd.set(qn("w:fill"), fill_hex)
+            pPr.append(shd)
 
-    def _add_paragraph(text: str, style: str = "Normal") -> None:
+    def _add_title_block() -> None:
+        kicker_p = doc.add_paragraph()
+        kicker_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        kicker_p.paragraph_format.space_before = Pt(4)
+        kicker_p.paragraph_format.space_after = Pt(4)
+        kr = kicker_p.add_run("RESEARCH PAPER  ·  VERIFIED SYNTHESIS")
+        kr.font.name = "Georgia"
+        kr.font.size = Pt(8.5)
+        kr.font.bold = True
+        kr.font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+
+        title_p = doc.add_paragraph()
+        title_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        title_p.paragraph_format.space_before = Pt(2)
+        title_p.paragraph_format.space_after = Pt(6)
+        tr = title_p.add_run(paper_title)
+        tr.font.name = "Georgia"
+        tr.font.size = Pt(19)
+        tr.font.bold = True
+        tr.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+
+        meta_p = doc.add_paragraph()
+        meta_p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        meta_p.paragraph_format.space_after = Pt(10)
+        mr = meta_p.add_run(subtitle_line)
+        mr.font.name = "Georgia"
+        mr.font.size = Pt(9)
+        mr.font.italic = True
+        mr.font.color.rgb = RGBColor(0x47, 0x55, 0x69)
+        _set_para_border(meta_p, bottom_hex="14284B")
+
+    def _add_heading(text: str, level: int) -> None:
+        h = doc.add_heading(level=level)
+        h.paragraph_format.keep_with_next = True
+        h.paragraph_format.space_before = Pt(14 if level <= 2 else 10)
+        h.paragraph_format.space_after = Pt(4)
+        r = h.add_run(text.strip())
+        r.font.name = "Georgia"
+        r.font.bold = True
+        if level == 1:
+            r.font.size = Pt(15)
+            r.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            _set_para_border(h, bottom_hex="CBD5E1")
+        elif level == 2:
+            r.font.size = Pt(13)
+            r.font.color.rgb = RGBColor(0x14, 0x28, 0x4B)
+            _set_para_border(h, bottom_hex="E2E8F0")
+        else:
+            r.font.size = Pt(11)
+            r.font.color.rgb = RGBColor(0x1E, 0x3A, 0x5F)
+
+    def _add_inline_runs(p, text: str, *, italic_base: bool = False) -> None:
+        token_re = re.compile(r"(\[[^\]]+\]\(https?://[^\s)]+\)|\*\*[^*]+\*\*|`[^`]+`|\*[^*\s][^*]*\*)")
+        pos = 0
+        for m in token_re.finditer(text):
+            if m.start() > pos:
+                r = p.add_run(text[pos:m.start()])
+                r.italic = italic_base
+            tok = m.group(0)
+            if tok.startswith("[") and "](" in tok:
+                link_m = re.match(r"^\[([^\]]+)\]\((https?://[^\s)]+)\)$", tok)
+                if link_m:
+                    lr = p.add_run(link_m.group(1))
+                    lr.font.color.rgb = RGBColor(0x1D, 0x4E, 0xD8)
+                    lr.underline = True
+                    ur = p.add_run(f" ({link_m.group(2)})")
+                    ur.font.size = Pt(8.5)
+                    ur.font.color.rgb = RGBColor(0x64, 0x74, 0x8B)
+                else:
+                    p.add_run(tok)
+            elif tok.startswith("**") and tok.endswith("**"):
+                r = p.add_run(tok[2:-2])
+                r.bold = True
+                r.italic = italic_base
+            elif tok.startswith("`") and tok.endswith("`"):
+                r = p.add_run(tok[1:-1])
+                r.font.name = "Courier New"
+                r.font.size = Pt(9)
+                r.font.color.rgb = RGBColor(0x0F, 0x17, 0x2A)
+            elif tok.startswith("*") and tok.endswith("*"):
+                r = p.add_run(tok[1:-1])
+                r.italic = True
+            pos = m.end()
+        if pos < len(text):
+            r = p.add_run(text[pos:])
+            r.italic = italic_base
+
+    def _add_paragraph(
+        text: str,
+        style: str = "Normal",
+        *,
+        justify: bool = True,
+        blockquote: bool = False,
+        abstract_box: bool = False,
+    ) -> None:
         p = doc.add_paragraph(style=style)
-        parts = re.split(r"(\*\*[^*]+\*\*|\*[^*]+\*|`[^`]+`)", text)
-        for part in parts:
-            if part.startswith("**") and part.endswith("**"):
-                run = p.add_run(part[2:-2])
-                run.bold = True
-            elif part.startswith("`") and part.endswith("`"):
-                run = p.add_run(part[1:-1])
-                run.font.name = "Courier New"
-                run.font.size = Pt(9)
-            elif part.startswith("*") and part.endswith("*"):
-                run = p.add_run(part[1:-1])
-                run.italic = True
-            else:
-                p.add_run(part)
+        if justify and style == "Normal":
+            p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        if blockquote or abstract_box:
+            p.paragraph_format.left_indent = Inches(0.25)
+            p.paragraph_format.right_indent = Inches(0.2)
+            p.paragraph_format.space_before = Pt(4)
+            p.paragraph_format.space_after = Pt(6)
+            _set_para_border(p, left_hex="14284B", fill_hex="F8FAFC")
+        _add_inline_runs(p, text, italic_base=blockquote)
 
     def _add_code_block(code: str) -> None:
         p = doc.add_paragraph(style="Normal")
+        p.paragraph_format.left_indent = Inches(0.2)
+        p.paragraph_format.space_before = Pt(4)
+        p.paragraph_format.space_after = Pt(6)
         run = p.add_run(code)
         run.font.name = "Courier New"
         run.font.size = Pt(8.5)
-        run.font.color.rgb = RGBColor(0x22, 0x22, 0x22)
-        pPr = p._p.get_or_add_pPr()
-        shd = OxmlElement("w:shd")
-        shd.set(qn("w:val"), "clear")
-        shd.set(qn("w:color"), "auto")
-        shd.set(qn("w:fill"), "F0F0F0")
-        pPr.append(shd)
+        run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
+        _set_para_border(p, left_hex="94A3B8", fill_hex="F1F5F9")
 
     def _add_horizontal_rule() -> None:
-        doc.add_paragraph("─" * 60, style="Normal")
-
-    def _render_frontmatter(fm_text: str) -> None:
-        doc.add_heading("Document Metadata", level=2)
-        table = doc.add_table(rows=0, cols=2)
-        table.style = "Light Shading Accent 1"
-        for line in fm_text.strip().splitlines():
-            if ":" in line:
-                key, _, val = line.partition(":")
-                row = table.add_row()
-                row.cells[0].text = key.strip()
-                row.cells[1].text = val.strip().strip('"')
-        doc.add_paragraph()
+        p = doc.add_paragraph(style="Normal")
+        p.paragraph_format.space_before = Pt(4)
+        p.paragraph_format.space_after = Pt(6)
+        _set_para_border(p, bottom_hex="CBD5E1")
 
     def _add_docx_table(headers: List[str], rows: List[List[str]]) -> None:
         num_cols = max(len(headers), max((len(r) for r in rows), default=0))
@@ -239,13 +459,15 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
                 shd = OxmlElement("w:shd")
                 shd.set(qn("w:val"), "clear")
                 shd.set(qn("w:color"), "auto")
-                shd.set(qn("w:fill"), "1A2F5E")
+                shd.set(qn("w:fill"), "14284B")
                 cell._tc.get_or_add_tcPr().append(shd)
                 for p in cell.paragraphs:
+                    p.paragraph_format.space_after = Pt(2)
                     for run in p.runs:
+                        run.font.name = "Georgia"
                         run.font.bold = True
                         run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
-                        run.font.size = Pt(9.5)
+                        run.font.size = Pt(9)
 
         for row_idx, r_data in enumerate(rows):
             row = table.add_row()
@@ -258,39 +480,28 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
                     shd = OxmlElement("w:shd")
                     shd.set(qn("w:val"), "clear")
                     shd.set(qn("w:color"), "auto")
-                    shd.set(qn("w:fill"), "F7F8FA")
+                    shd.set(qn("w:fill"), "F8FAFC")
                     cell._tc.get_or_add_tcPr().append(shd)
                 for p in cell.paragraphs:
+                    p.paragraph_format.space_after = Pt(2)
                     for run in p.runs:
-                        run.font.size = Pt(9)
-                        run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
+                        run.font.name = "Georgia"
+                        run.font.size = Pt(8.5)
+                        run.font.color.rgb = RGBColor(0x1E, 0x29, 0x3B)
 
         doc.add_paragraph()
 
-    # ── Parse and render ──────────────────────────────────────────
-    lines = markdown_text.splitlines()
+    # ── Render Paper Title Header & Body ───────────────────────────
+    _add_title_block()
+
+    lines = body_md.splitlines()
     i = 0
     in_code_block = False
     code_lines: List[str] = []
-    frontmatter_lines: List[str] = []
-    in_frontmatter = False
+    in_abstract = False
 
     while i < len(lines):
         line = lines[i]
-
-        # YAML frontmatter
-        if i == 0 and line.strip() == "---":
-            in_frontmatter = True
-            i += 1
-            continue
-        if in_frontmatter:
-            if line.strip() == "---":
-                in_frontmatter = False
-                _render_frontmatter("\n".join(frontmatter_lines))
-            else:
-                frontmatter_lines.append(line)
-            i += 1
-            continue
 
         # Fenced code blocks
         if line.strip().startswith("```"):
@@ -319,11 +530,18 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
             continue
 
         # Headings
-        if line.startswith("### "):
+        if re.match(r"^#{4,6}\s+", line):
+            in_abstract = False
+            _add_heading(re.sub(r"^#{4,6}\s+", "", line), 4)
+        elif line.startswith("### "):
+            in_abstract = False
             _add_heading(line[4:], 3)
         elif line.startswith("## "):
-            _add_heading(line[3:], 2)
+            heading_txt = line[3:].strip()
+            in_abstract = heading_txt.lower() in ("abstract", "executive summary")
+            _add_heading(heading_txt, 2)
         elif line.startswith("# "):
+            in_abstract = False
             _add_heading(line[2:], 1)
 
         # Horizontal rule
@@ -332,15 +550,15 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
 
         # Bullet list
         elif re.match(r"^[\-\*\+]\s+", line):
-            _add_paragraph(re.sub(r"^[\-\*\+]\s+", "", line), style="List Bullet")
+            _add_paragraph(re.sub(r"^[\-\*\+]\s+", "", line), style="List Bullet", justify=False)
 
         # Numbered list
         elif re.match(r"^\d+\.\s+", line):
-            _add_paragraph(re.sub(r"^\d+\.\s+", "", line), style="List Number")
+            _add_paragraph(re.sub(r"^\d+\.\s+", "", line), style="List Number", justify=False)
 
         # Blockquote
         elif line.startswith("> "):
-            _add_paragraph(line[2:], style="Normal")
+            _add_paragraph(line[2:], style="Normal", justify=False, blockquote=True)
 
         # Blank line — skip
         elif line.strip() == "":
@@ -348,7 +566,7 @@ def _export_docx(markdown_text: str, output_path: Path) -> Path:
 
         # Regular paragraph
         else:
-            _add_paragraph(line)
+            _add_paragraph(line, abstract_box=in_abstract)
 
         i += 1
 
@@ -481,19 +699,53 @@ def _export_txt(markdown_text: str, output_path: Path) -> Path:
     return output_path
 
 
-# ─── PDF Export (ReportLab fallback with rich tables) ────────────────────────
+# ─── PDF Export (Academic Research Paper styling via ReportLab) ────────────
+
+def _xml_escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _format_inline_rl(text: str) -> str:
+    """Format Markdown links, code, bold, italic, and bracketed citations for ReportLab."""
+    placeholders: Dict[str, str] = {}
+
+    def _stash_link(m: re.Match) -> str:
+        tok = f"\x00L{len(placeholders)}\x00"
+        label = _xml_escape(m.group(1))
+        url = _xml_escape(m.group(2)).replace('"', "&quot;")
+        placeholders[tok] = f'<a href="{url}" color="#1D4ED8"><u>{label}</u></a>'
+        return tok
+
+    def _stash_code(m: re.Match) -> str:
+        tok = f"\x00C{len(placeholders)}\x00"
+        code_txt = _xml_escape(m.group(1))
+        placeholders[tok] = f'<font name="Courier" size="8.5" color="#0F172A">{code_txt}</font>'
+        return tok
+
+    working = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", _stash_link, text)
+    working = re.sub(r"`([^`]+)`", _stash_code, working)
+    working = _xml_escape(working)
+    working = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", working)
+    working = re.sub(r"\*([^*\n]+?)\*", r"<i>\1</i>", working)
+    working = re.sub(
+        r"\[(\d+(?:\s*,\s*\d+)*)\]",
+        r'<super><font size="7" color="#1E3A5F">[\1]</font></super>',
+        working,
+    )
+    for tok, replacement in placeholders.items():
+        working = working.replace(tok, replacement)
+    return working
+
 
 def _safe_paragraph(text: str, style):
     """Build a ReportLab Paragraph, falling back to plain escaped text if inline tags fail."""
     from reportlab.platypus import Paragraph
 
-    escaped = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    rich = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    rich = re.sub(r"\*(.+?)\*", r"<i>\1</i>", rich)
+    rich = _format_inline_rl(text)
     try:
         return Paragraph(rich, style)
     except Exception:
-        return Paragraph(escaped, style)
+        return Paragraph(_xml_escape(text), style)
 
 
 def _build_pdf_table(headers: List[str], rows: List[List[str]], styles):
@@ -506,17 +758,17 @@ def _build_pdf_table(headers: List[str], rows: List[List[str]], styles):
         "TH",
         parent=styles["Normal"],
         fontSize=8.5,
-        leading=11,
+        leading=11.5,
         textColor=colors.white,
-        fontName="Helvetica-Bold",
+        fontName="Times-Bold",
     )
     body_style = ParagraphStyle(
         "TD",
         parent=styles["Normal"],
-        fontSize=8,
-        leading=10.5,
-        textColor=colors.HexColor("#222222"),
-        fontName="Helvetica",
+        fontSize=8.5,
+        leading=11.5,
+        textColor=colors.HexColor("#1E293B"),
+        fontName="Times-Roman",
     )
 
     data = []
@@ -536,86 +788,267 @@ def _build_pdf_table(headers: List[str], rows: List[List[str]], styles):
         while len(r) < num_cols:
             r.append(Paragraph("", body_style))
 
-    # A4 printable width: 21cm - 2 * 2.5cm = 16.0cm
-    col_width = (16.0 / max(num_cols, 1)) * cm
-    t = Table(data, colWidths=[col_width] * num_cols)
+    # A4 printable width: 21cm - 2 * 2.2cm = 16.6cm
+    col_width = (16.6 / max(num_cols, 1)) * cm
+    t = Table(data, colWidths=[col_width] * num_cols, repeatRows=1 if headers else 0)
 
     t_style = [
-        ('ALIGN', (0, 0), (-1, -1), 'LEFT'),
-        ('VALIGN', (0, 0), (-1, -1), 'TOP'),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('TOPPADDING', (0, 0), (-1, -1), 4),
-        ('LEFTPADDING', (0, 0), (-1, -1), 5),
-        ('RIGHTPADDING', (0, 0), (-1, -1), 5),
-        ('GRID', (0, 0), (-1, -1), 0.5, colors.HexColor('#d0d5dd')),
+        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("LINEBELOW", (0, 0), (-1, 0), 1.2, colors.HexColor("#14284B")),
+        ("LINEBELOW", (0, -1), (-1, -1), 1.0, colors.HexColor("#94A3B8")),
+        ("INNERGRID", (0, 1), (-1, -1), 0.35, colors.HexColor("#E2E8F0")),
     ]
     if headers:
-        t_style.append(('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1a2f5e')))
+        t_style.append(("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#14284B")))
         start_row = 1
     else:
         start_row = 0
 
     for r in range(start_row, len(data)):
         if r % 2 == 0:
-            t_style.append(('BACKGROUND', (0, r), (-1, r), colors.HexColor('#f7f8fa')))
+            t_style.append(("BACKGROUND", (0, r), (-1, r), colors.HexColor("#F8FAFC")))
 
     t.setStyle(TableStyle(t_style))
     return t
 
 
 def _export_pdf_reportlab(markdown_text: str, output_path: Path) -> Path:
-    """PDF generation via ReportLab with tables, headings, and lists."""
+    """Academic research-paper styled PDF generation via pure-Python ReportLab."""
+    from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import cm
     from reportlab.lib import colors
     from reportlab.platypus import (
-        SimpleDocTemplate, Paragraph, Spacer, HRFlowable, Preformatted,
+        HRFlowable,
+        Paragraph,
+        Preformatted,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
     )
+
+    meta, paper_title, body_md = _extract_frontmatter_and_title(markdown_text)
+    subtitle_line = _format_paper_subtitle(meta)
 
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(
-        "H1Style", parent=styles["Heading1"], fontSize=18, leading=22, textColor=colors.HexColor("#1a2f5e"),
-    ))
-    styles.add(ParagraphStyle(
-        "H2Style", parent=styles["Heading2"], fontSize=14, leading=18, textColor=colors.HexColor("#1a2f5e"),
-    ))
-    styles.add(ParagraphStyle(
-        "H3Style", parent=styles["Heading3"], fontSize=11, leading=15, textColor=colors.HexColor("#2c4a7c"),
-    ))
-
-    doc = SimpleDocTemplate(
-        str(output_path), pagesize=A4,
-        leftMargin=2.5*cm, rightMargin=2.5*cm,
-        topMargin=2.5*cm, bottomMargin=2.5*cm,
+    kicker_style = ParagraphStyle(
+        "PaperKicker",
+        fontName="Times-Bold",
+        fontSize=8.5,
+        leading=11,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#1E3A5F"),
+        spaceAfter=4,
+    )
+    title_style = ParagraphStyle(
+        "PaperTitle",
+        fontName="Times-Bold",
+        fontSize=19,
+        leading=24,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#0F172A"),
+        spaceAfter=6,
+    )
+    meta_style = ParagraphStyle(
+        "PaperMeta",
+        fontName="Times-Italic",
+        fontSize=9,
+        leading=13,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#475569"),
+        spaceAfter=10,
+    )
+    h1_style = ParagraphStyle(
+        "PaperH1",
+        parent=styles["Heading1"],
+        fontName="Times-Bold",
+        fontSize=14.5,
+        leading=19,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=12,
+        spaceAfter=4,
+        keepWithNext=True,
+    )
+    h2_style = ParagraphStyle(
+        "PaperH2",
+        parent=styles["Heading2"],
+        fontName="Times-Bold",
+        fontSize=13,
+        leading=17,
+        textColor=colors.HexColor("#14284B"),
+        spaceBefore=12,
+        spaceAfter=4,
+        keepWithNext=True,
+    )
+    h3_style = ParagraphStyle(
+        "PaperH3",
+        parent=styles["Heading3"],
+        fontName="Times-Bold",
+        fontSize=11,
+        leading=15,
+        textColor=colors.HexColor("#1E3A5F"),
+        spaceBefore=9,
+        spaceAfter=3,
+        keepWithNext=True,
+    )
+    h4_style = ParagraphStyle(
+        "PaperH4",
+        parent=styles["Heading4"],
+        fontName="Times-BoldItalic",
+        fontSize=10,
+        leading=14,
+        textColor=colors.HexColor("#334155"),
+        spaceBefore=7,
+        spaceAfter=2,
+        keepWithNext=True,
+    )
+    body_style = ParagraphStyle(
+        "PaperBody",
+        parent=styles["Normal"],
+        fontName="Times-Roman",
+        fontSize=10.5,
+        leading=15.5,
+        alignment=TA_JUSTIFY,
+        textColor=colors.HexColor("#1E293B"),
+        spaceAfter=6,
+    )
+    list_style = ParagraphStyle(
+        "PaperList",
+        parent=body_style,
+        alignment=TA_LEFT,
+        leftIndent=14,
+        firstLineIndent=-9,
+        spaceAfter=3.5,
+    )
+    ref_style = ParagraphStyle(
+        "PaperRef",
+        parent=body_style,
+        fontSize=9.5,
+        leading=13.5,
+        alignment=TA_LEFT,
+        leftIndent=18,
+        firstLineIndent=-18,
+        spaceAfter=4,
+    )
+    quote_style = ParagraphStyle(
+        "PaperQuote",
+        parent=body_style,
+        fontName="Times-Italic",
+        fontSize=10,
+        leading=14.5,
+        alignment=TA_LEFT,
+        textColor=colors.HexColor("#334155"),
+        spaceAfter=0,
+    )
+    abstract_style = ParagraphStyle(
+        "PaperAbstract",
+        parent=body_style,
+        fontSize=10,
+        leading=14.5,
+        alignment=TA_JUSTIFY,
+        textColor=colors.HexColor("#1E293B"),
+        spaceAfter=2,
+    )
+    code_style = ParagraphStyle(
+        "PaperCode",
+        parent=styles["Code"],
+        fontName="Courier",
+        fontSize=8.2,
+        leading=11.2,
+        textColor=colors.HexColor("#0F172A"),
+        backColor=colors.HexColor("#F1F5F9"),
+        leftIndent=8,
+        rightIndent=8,
+        spaceBefore=4,
+        spaceAfter=6,
     )
 
-    story = []
-    lines = markdown_text.splitlines()
+    page_w, page_h = A4
+    margin_x = 2.2 * cm
+    margin_y = 2.4 * cm
+    short_header = (paper_title[:68] + "...") if len(paper_title) > 70 else paper_title
+
+    def _draw_chrome(canvas, doc_obj, *, first_page: bool) -> None:
+        canvas.saveState()
+        if not first_page:
+            canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+            canvas.setLineWidth(0.5)
+            header_y = page_h - 1.55 * cm
+            canvas.line(margin_x, header_y - 4, page_w - margin_x, header_y - 4)
+            canvas.setFont("Times-Italic", 8.5)
+            canvas.setFillColor(colors.HexColor("#64748B"))
+            canvas.drawString(margin_x, header_y, short_header)
+            canvas.setFont("Times-Bold", 8)
+            canvas.drawRightString(page_w - margin_x, header_y, "QUEST RESEARCH PAPER")
+
+        # Footer on all pages
+        footer_y = 1.45 * cm
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.5)
+        canvas.line(margin_x, footer_y + 10, page_w - margin_x, footer_y + 10)
+        canvas.setFont("Times-Italic", 8.5)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(margin_x, footer_y, "Generated by Quest Research AI")
+        canvas.setFont("Times-Roman", 8.5)
+        canvas.drawRightString(page_w - margin_x, footer_y, f"Page {doc_obj.page}")
+        canvas.restoreState()
+
+    def _callout_box(flowable) -> Table:
+        box = Table([[flowable]], colWidths=[16.6 * cm])
+        box.setStyle(
+            TableStyle([
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("LINEBEFORE", (0, 0), (0, -1), 2.5, colors.HexColor("#14284B")),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ])
+        )
+        return box
+
+    doc = SimpleDocTemplate(
+        str(output_path),
+        pagesize=A4,
+        leftMargin=margin_x,
+        rightMargin=margin_x,
+        topMargin=margin_y,
+        bottomMargin=margin_y,
+        title=paper_title,
+    )
+
+    story: List[Any] = [
+        Paragraph("RESEARCH PAPER  ·  VERIFIED SYNTHESIS", kicker_style),
+        _safe_paragraph(paper_title, title_style),
+        Paragraph(_xml_escape(subtitle_line), meta_style),
+        HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#14284B")),
+        Spacer(1, 0.35 * cm),
+    ]
+
+    lines = body_md.splitlines()
     i = 0
     in_code_block = False
     code_acc: List[str] = []
-    in_frontmatter = False
+    in_references = False
+    in_abstract = False
 
     while i < len(lines):
         line = lines[i]
-        if i == 0 and line.strip() == "---":
-            in_frontmatter = True
-            i += 1
-            continue
-        if in_frontmatter:
-            if line.strip() == "---":
-                in_frontmatter = False
-            i += 1
-            continue
 
         if line.strip().startswith("```"):
             if not in_code_block:
                 in_code_block = True
                 code_acc = []
             else:
-                story.append(Preformatted("\n".join(code_acc), styles["Code"]))
-                story.append(Spacer(1, 0.2*cm))
+                story.append(Preformatted("\n".join(code_acc), code_style))
+                story.append(Spacer(1, 0.15 * cm))
                 in_code_block = False
                 code_acc = []
             i += 1
@@ -634,38 +1067,63 @@ def _export_pdf_reportlab(markdown_text: str, output_path: Path) -> Path:
             headers, rows = _parse_markdown_table(tbl_lines)
             tbl = _build_pdf_table(headers, rows, styles)
             if tbl:
+                story.append(Spacer(1, 0.15 * cm))
                 story.append(tbl)
-                story.append(Spacer(1, 0.25*cm))
+                story.append(Spacer(1, 0.25 * cm))
             continue
 
-        if line.startswith("# "):
-            story.append(_safe_paragraph(line[2:], styles["H1Style"]))
-            story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#1a2f5e")))
-            story.append(Spacer(1, 0.2*cm))
-        elif line.startswith("## "):
-            story.append(Spacer(1, 0.25*cm))
-            story.append(_safe_paragraph(line[3:], styles["H2Style"]))
-            story.append(Spacer(1, 0.15*cm))
+        # Headings
+        if re.match(r"^#{4,6}\s+", line):
+            in_abstract = False
+            in_references = False
+            story.append(_safe_paragraph(re.sub(r"^#{4,6}\s+", "", line), h4_style))
         elif line.startswith("### "):
-            story.append(Spacer(1, 0.2*cm))
-            story.append(_safe_paragraph(line[4:], styles["H3Style"]))
-            story.append(Spacer(1, 0.1*cm))
+            in_abstract = False
+            in_references = False
+            story.append(_safe_paragraph(line[4:], h3_style))
+        elif line.startswith("## "):
+            heading_txt = line[3:].strip()
+            lower_h = heading_txt.lower()
+            in_abstract = lower_h in ("abstract", "executive summary")
+            in_references = any(k in lower_h for k in ("references", "sources", "bibliography", "citations"))
+            story.append(_safe_paragraph(heading_txt, h2_style))
+            story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#CBD5E1")))
+            story.append(Spacer(1, 0.15 * cm))
+        elif line.startswith("# "):
+            in_abstract = False
+            in_references = False
+            story.append(_safe_paragraph(line[2:], h1_style))
+            story.append(HRFlowable(width="100%", thickness=1.0, color=colors.HexColor("#1E3A5F")))
+            story.append(Spacer(1, 0.15 * cm))
         elif re.match(r"^-{3,}$", line.strip()) or re.match(r"^={3,}$", line.strip()):
-            story.append(HRFlowable(width="100%", thickness=0.5, color=colors.grey))
-            story.append(Spacer(1, 0.15*cm))
-        elif re.match(r"^[\-\*]\s+", line):
-            bullet_text = re.sub(r"^[\-\*]\s+", "", line)
-            story.append(_safe_paragraph("• " + bullet_text, styles["Normal"]))
-        elif re.match(r"^\d+\.\s+", line):
-            story.append(_safe_paragraph(line, styles["Normal"]))
+            story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor("#CBD5E1")))
+            story.append(Spacer(1, 0.15 * cm))
+        elif line.startswith("> "):
+            story.append(_callout_box(_safe_paragraph(line[2:], quote_style)))
+            story.append(Spacer(1, 0.15 * cm))
+        elif re.match(r"^[\-\*•]\s+", line):
+            bullet_text = re.sub(r"^[\-\*•]\s+", "", line)
+            target_style = ref_style if in_references else list_style
+            story.append(_safe_paragraph("• " + bullet_text, target_style))
+        elif re.match(r"^\d+[.)]\s+", line):
+            target_style = ref_style if in_references else list_style
+            story.append(_safe_paragraph(line, target_style))
         elif line.strip() == "":
-            story.append(Spacer(1, 0.2*cm))
+            story.append(Spacer(1, 0.12 * cm))
         else:
-            story.append(_safe_paragraph(line, styles["Normal"]))
+            if in_abstract:
+                story.append(_callout_box(_safe_paragraph(line, abstract_style)))
+                story.append(Spacer(1, 0.12 * cm))
+            else:
+                story.append(_safe_paragraph(line, ref_style if in_references else body_style))
 
         i += 1
 
-    doc.build(story)
+    doc.build(
+        story,
+        onFirstPage=lambda c, d: _draw_chrome(c, d, first_page=True),
+        onLaterPages=lambda c, d: _draw_chrome(c, d, first_page=False),
+    )
     return output_path
 
 

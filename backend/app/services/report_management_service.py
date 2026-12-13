@@ -290,42 +290,87 @@ class ReportManagementService:
         payload: ReportExportRequest,
     ) -> Tuple[Path, str, str]:
         owner = self._require_owner(owner_id)
-        report = self._require_report(report_id, owner)
-
-        if payload.version_id is not None:
-            version = self._repository.get_version(payload.version_id, owner)
-            if version is None or version["report_id"] != report_id:
-                raise NotFoundError("Report version not found.")
-        else:
-            version = self._repository.get_version_by_number(
-                report_id, int(report["version"]), owner
-            )
-            if version is None:  # pragma: no cover - report/version invariant
-                raise NotFoundError("Report version not found.")
-
         if self._exporter is None:  # pragma: no cover - container always wires it
             raise FileProcessingError("The report exporter is not configured.")
 
+        report = self._repository.get_report(report_id, owner)
+        if report is not None:
+            if payload.version_id is not None:
+                version = self._repository.get_version(payload.version_id, owner)
+                if version is None or version["report_id"] != report_id:
+                    raise NotFoundError("Report version not found.")
+            else:
+                version = self._repository.get_version_by_number(
+                    report_id, int(report["version"]), owner
+                )
+                if version is None:  # pragma: no cover - report/version invariant
+                    raise NotFoundError("Report version not found.")
+
+            path, filename, media_type = self._exporter.export(
+                ExportRequest(
+                    content=version["content_markdown"],
+                    topic=report["title"],
+                    format=payload.format.value,
+                    citation_style=payload.citation_style.value,
+                )
+            )
+
+            if version["version"] == report["version"]:
+                self._repository.update_report(
+                    report_id,
+                    owner,
+                    {
+                        "format": payload.format.value,
+                        "storage_reference": filename,
+                    },
+                )
+            logger.info(
+                "report.exported",
+                extra={"report_id": report_id, "format": payload.format.value},
+            )
+            return path, filename, media_type
+
+        # Ephemeral SQLite may be empty after a container restart; fall back to the
+        # PostgreSQL/session store for the matching owned session or research_id.
+        session_rec = None
+        try:
+            from app.infrastructure.postgres_bridge import get_session_by_id
+            session_rec = get_session_by_id(report_id, user_id=owner)
+        except Exception:
+            session_rec = None
+        if session_rec is None:
+            try:
+                from session_manager import SessionManager
+                session_rec = SessionManager().get_session(report_id, user_id=owner)
+            except Exception:
+                session_rec = None
+
+        if session_rec is None:
+            raise NotFoundError("Report not found.")
+
+        raw_content = (
+            session_rec.get("report_content")
+            or session_rec.get("final_report")
+            or session_rec.get("report")
+            or ""
+        ).strip()
+        if not raw_content and session_rec.get("saved_report_path"):
+            candidate = Path(str(session_rec["saved_report_path"]))
+            if candidate.is_file():
+                raw_content = candidate.read_text(encoding="utf-8").strip()
+        if not raw_content:
+            raise NotFoundError("Report content not found for this session.")
+
         path, filename, media_type = self._exporter.export(
             ExportRequest(
-                content=version["content_markdown"],
-                topic=report["title"],
+                content=clean_report_markdown(raw_content) or raw_content,
+                topic=str(session_rec.get("topic") or "Research Report"),
                 format=payload.format.value,
                 citation_style=payload.citation_style.value,
             )
         )
-
-        if version["version"] == report["version"]:
-            self._repository.update_report(
-                report_id,
-                owner,
-                {
-                    "format": payload.format.value,
-                    "storage_reference": filename,
-                },
-            )
         logger.info(
-            "report.exported",
+            "report.exported_from_session_fallback",
             extra={"report_id": report_id, "format": payload.format.value},
         )
         return path, filename, media_type

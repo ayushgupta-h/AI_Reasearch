@@ -1151,6 +1151,24 @@ export function ReportEditorPage() {
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [exportingFmt, setExportingFmt] = useState<'pdf' | 'docx' | 'markdown' | null>(null);
+
+  const resolvedTitle = report?.title || session?.title || session?.topic || 'Research Report';
+
+  const handleExport = async (fmt: 'pdf' | 'docx' | 'markdown') => {
+    setExportingFmt(fmt);
+    try {
+      await downloadExport(sessionId, fmt, {
+        content: content || undefined,
+        topic: resolvedTitle,
+      });
+      toast.push(`${fmt.toUpperCase()} exported`, 'success');
+    } catch (e) {
+      toast.push(apiError(e), 'error');
+    } finally {
+      setExportingFmt(null);
+    }
+  };
 
   useEffect(() => {
     const text = report?.content || (session as any)?.report_content || (session as any)?.content || (session as any)?.report;
@@ -1182,7 +1200,9 @@ export function ReportEditorPage() {
         <div className="flex items-center gap-2">
           <Button size="sm" onClick={() => setPreview(!preview)}>{preview ? 'Edit Markdown' : 'Preview'}</Button>
           <Button size="sm" variant="primary" loading={saving} onClick={save} disabled={!dirty}>Save Version</Button>
-          <Button size="sm" onClick={() => downloadExport(sessionId, 'pdf')}>Export PDF</Button>
+          <Button size="sm" loading={exportingFmt === 'markdown'} onClick={() => handleExport('markdown')}>Export MD</Button>
+          <Button size="sm" loading={exportingFmt === 'docx'} onClick={() => handleExport('docx')}>Export Word</Button>
+          <Button size="sm" loading={exportingFmt === 'pdf'} onClick={() => handleExport('pdf')}>Export PDF</Button>
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto p-8">
@@ -1206,14 +1226,7 @@ export function ReportEditorPage() {
                 onCite={(n) => {
                   toast.push(`Citation [${n}] reference in document`, 'info');
                 }}
-                onExport={async (fmt) => {
-                  try {
-                    await downloadExport(sessionId, fmt);
-                    toast.push(`${fmt.toUpperCase()} exported`, 'success');
-                  } catch (e) {
-                    toast.push(apiError(e), 'error');
-                  }
-                }}
+                onExport={handleExport}
               />
             </div>
           ) : (
