@@ -54,8 +54,8 @@ python-dotenv
 # HTTP Client
 aiohttp
 
-# Data Analysis
-pandas
+# Data Analysis (uncomment if needed; omitted in production to save container RAM)
+# pandas
 
 # Tokenization
 tiktoken
@@ -81,8 +81,8 @@ html5lib
 python-docx          # DOCX / Word export
 pypdf>=4.0.0         # PDF text extraction for document ingestion
 markdown             # Markdown → HTML (for PDF pipeline)
-weasyprint           # HTML → PDF (primary PDF engine)
-reportlab            # Plain-text PDF fallback (no system deps)
+# weasyprint         # Disabled by default (ReportLab handles PDF export without Cairo/Pango RAM overhead)
+reportlab            # Pure-Python PDF engine (low memory, no system deps)
 
 # ==============================
 # FastAPI REST Server
@@ -103,9 +103,9 @@ cryptography>=42.0.0
 # ==============================
 # Vector Knowledge Base (RAG)
 # ==============================
-chromadb             # Persistent vector store
+chromadb             # Persistent vector store (optional in low-RAM production)
 langchain-chroma     # LangChain ↔ ChromaDB integration
-sentence-transformers # Local embedding model (all-MiniLM-L6-v2)
+# sentence-transformers # Disabled in low-RAM 512MB production (pulls PyTorch)
 
 # ==============================
 # Respan Gateway (in-process LLM routing)

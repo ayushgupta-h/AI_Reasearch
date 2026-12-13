@@ -137,14 +137,18 @@ def _extract_pdf_text(raw_bytes: bytes, max_chars: int) -> str:
 
 def _extract_html_text(html: str, max_chars: int) -> tuple[str, str]:
     """Return ``(title, body_text)`` from raw HTML using BeautifulSoup + lxml."""
-    soup = BeautifulSoup(html, "lxml")
-    title = ""
-    if soup.title and soup.title.string:
-        title = soup.title.string.strip()
-    for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
-        tag.decompose()
-    body_text = soup.get_text(separator=" ", strip=True)
-    return title, _truncate_cleanly(body_text, max_chars)
+    bounded_html = html[:500_000] if len(html) > 500_000 else html
+    soup = BeautifulSoup(bounded_html, "lxml")
+    try:
+        title = ""
+        if soup.title and soup.title.string:
+            title = soup.title.string.strip()
+        for tag in soup(["script", "style", "nav", "footer", "header", "aside", "noscript"]):
+            tag.decompose()
+        body_text = soup.get_text(separator=" ", strip=True)
+        return title, _truncate_cleanly(body_text, max_chars)
+    finally:
+        soup.decompose()
 
 
 class Crawl4AIScraperService:
@@ -421,13 +425,38 @@ class Crawl4AIScraperService:
             logger.warning("crawl4ai.local_sdk_failed error=%s", redact(str(exc)))
             return None
 
-    async def _scrape_via_httpx(self, urls: List[str]) -> List[ScrapedPage]:
-        """Fast concurrent async HTTP + BeautifulSoup(lxml) + pypdf fallback."""
-        global_sem = asyncio.Semaphore(25)
+    async def _scrape_via_httpx(
+        self,
+        urls: List[str],
+        *,
+        max_html_bytes: int = 1_000_000,
+        max_pdf_bytes: int = 3_000_000,
+    ) -> List[ScrapedPage]:
+        """Fast concurrent async HTTP + BeautifulSoup(lxml) + pypdf fallback with byte caps."""
+        is_prod = str(getattr(self._settings, "app_env", "") or "").strip().lower() == "production"
+        max_conc = 8 if is_prod else 20
+        global_sem = asyncio.Semaphore(max_conc)
         domain_sems: Dict[str, asyncio.Semaphore] = {}
         max_chars = self._settings.scraper_max_chars_per_page
-        limits = httpx.Limits(max_connections=40, max_keepalive_connections=20)
+        limits = httpx.Limits(
+            max_connections=max_conc + 4,
+            max_keepalive_connections=min(max_conc, 8),
+        )
         headers = {"User-Agent": _DEFAULT_USER_AGENT}
+
+        async def _read_bounded_bytes(resp: httpx.Response, cap: int) -> bytes:
+            buf = bytearray()
+            async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                if not chunk:
+                    continue
+                remaining = cap - len(buf)
+                if remaining <= 0:
+                    break
+                if len(chunk) > remaining:
+                    buf.extend(chunk[:remaining])
+                    break
+                buf.extend(chunk)
+            return bytes(buf)
 
         async def _fetch_one(client: httpx.AsyncClient, url: str) -> ScrapedPage:
             domain = urlparse(url).netloc.lower() or "default"
@@ -436,40 +465,61 @@ class Crawl4AIScraperService:
             async with global_sem:
                 async with dom_sem:
                     try:
-                        resp = await client.get(url, headers=headers, timeout=8.0)
-                        elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
-                        if resp.status_code >= 400:
+                        async with client.stream("GET", url, headers=headers, timeout=8.0) as resp:
+                            elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+                            if resp.status_code >= 400:
+                                return ScrapedPage(
+                                    url=url,
+                                    title="",
+                                    content="",
+                                    word_count=0,
+                                    status_code=resp.status_code,
+                                    success=False,
+                                    engine="httpx_lxml_fallback",
+                                    error=f"HTTP {resp.status_code}",
+                                    elapsed_ms=elapsed_ms,
+                                )
+
+                            ctype = (resp.headers.get("content-type") or "").lower()
+                            is_pdf = "application/pdf" in ctype or urlparse(url).path.lower().endswith(".pdf")
+                            cap = max_pdf_bytes if is_pdf else max_html_bytes
+
+                            raw_cl = resp.headers.get("content-length")
+                            if is_pdf and raw_cl and raw_cl.isdigit() and int(raw_cl) > cap * 2:
+                                return ScrapedPage(
+                                    url=url,
+                                    title="",
+                                    content="",
+                                    word_count=0,
+                                    status_code=resp.status_code,
+                                    success=False,
+                                    engine="httpx_lxml_fallback",
+                                    error="PDF too large for container memory budget",
+                                    elapsed_ms=elapsed_ms,
+                                )
+
+                            raw_bytes = await _read_bounded_bytes(resp, cap)
+                            if is_pdf:
+                                content = _extract_pdf_text(raw_bytes, max_chars)
+                                title = ""
+                            else:
+                                enc = resp.encoding or "utf-8"
+                                html_text = raw_bytes.decode(enc, errors="replace")
+                                title, content = _extract_html_text(html_text, max_chars)
+
+                            elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+                            ok = len(content) >= 80
                             return ScrapedPage(
                                 url=url,
-                                title="",
-                                content="",
-                                word_count=0,
+                                title=title,
+                                content=content,
+                                word_count=len(content.split()),
                                 status_code=resp.status_code,
-                                success=False,
+                                success=ok,
                                 engine="httpx_lxml_fallback",
-                                error=f"HTTP {resp.status_code}",
+                                error=None if ok else "Insufficient extracted content",
                                 elapsed_ms=elapsed_ms,
                             )
-
-                        ctype = (resp.headers.get("content-type") or "").lower()
-                        if "application/pdf" in ctype or urlparse(url).path.lower().endswith(".pdf"):
-                            content = _extract_pdf_text(resp.content, max_chars)
-                            title = ""
-                        else:
-                            title, content = _extract_html_text(resp.text, max_chars)
-
-                        ok = len(content) >= 80
-                        return ScrapedPage(
-                            url=url,
-                            title=title,
-                            content=content,
-                            word_count=len(content.split()),
-                            status_code=resp.status_code,
-                            success=ok,
-                            engine="httpx_lxml_fallback",
-                            error=None if ok else "Insufficient extracted content",
-                            elapsed_ms=elapsed_ms,
-                        )
                     except Exception as exc:
                         elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
                         return ScrapedPage(

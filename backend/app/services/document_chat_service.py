@@ -71,6 +71,64 @@ class DocumentChatService:
         self._chat_service = chat_service
         self._settings = settings or getattr(chat_service, "settings", None) or get_settings()
 
+    def _use_chroma(self) -> bool:
+        """Skip local ChromaDB in low-RAM production unless Chroma Cloud or ENABLE_LOCAL_CHROMA is configured."""
+        has_cloud = bool(
+            getattr(self._settings, "chroma_api_key", "")
+            and getattr(self._settings, "chroma_tenant", "")
+            and getattr(self._settings, "chroma_database", "")
+        )
+        if has_cloud:
+            return True
+        if str(getattr(self._settings, "app_env", "") or "").strip().lower() != "production":
+            return True
+        return os.getenv("ENABLE_LOCAL_CHROMA", "").strip().lower() in ("1", "true", "yes")
+
+    @staticmethod
+    def _rank_pg_chunks(
+        *,
+        document_id: str,
+        user_id: str,
+        filename: str,
+        query: str,
+        k: int,
+        start_index: int = 1,
+    ) -> List[Dict[str, Any]]:
+        """Rank persisted PostgreSQL document chunks lexically without ChromaDB."""
+        try:
+            from app.infrastructure.postgres_bridge import get_document_chunks
+            chunks = get_document_chunks(document_id, user_id) or []
+        except Exception:
+            chunks = []
+        if not chunks:
+            return []
+
+        q_terms = {t.lower() for t in re.findall(r"[a-zA-Z0-9]{2,}", query or "")}
+        scored: List[Tuple[int, int, Dict[str, Any]]] = []
+        for idx, ch in enumerate(chunks):
+            txt = str(ch.get("content") or "")
+            if not txt.strip():
+                continue
+            low = txt.lower()
+            hits = sum(1 for t in q_terms if t in low)
+            scored.append((hits, -idx, ch))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+        passages: List[Dict[str, Any]] = []
+        for offset, (_hits, _neg, ch) in enumerate(scored[:k]):
+            txt = str(ch.get("content") or "")
+            page_num = ch.get("page_number", 1)
+            passages.append({
+                "index": start_index + offset,
+                "document_id": document_id,
+                "filename": filename,
+                "page_number": page_num,
+                "section": ch.get("section") or f"Page {page_num}",
+                "text": txt,
+                "snippet": (txt[:200] + "...") if len(txt) > 200 else txt,
+            })
+        return passages
+
     # ── Single-Document Chat ──────────────────────────────────────────────
 
     def chat_with_document(
@@ -127,17 +185,22 @@ class DocumentChatService:
             if last_user:
                 retrieval_query = f"{last_user} {clean_q}".strip()
 
-        # 4. Retrieve relevant passages from ChromaDB
+        # 4. Retrieve relevant passages (ChromaDB when enabled, otherwise PostgreSQL chunks/preview)
         memories = []
-        try:
-            store = ResearchMemoryStore(user_id=user_id, project_id=project_id)
-            memories = store.search_memories(
-                query=retrieval_query,
-                k=10,
-                document_id=document_id,
-            )
-        except Exception as exc:
-            logger.warning(f"Vector search failed, using document preview fallback: {exc}")
+        if self._use_chroma():
+            try:
+                store = ResearchMemoryStore(
+                    settings=self._settings,
+                    user_id=user_id,
+                    project_id=project_id,
+                )
+                memories = store.search_memories(
+                    query=retrieval_query,
+                    k=10,
+                    document_id=document_id,
+                )
+            except Exception as exc:
+                logger.warning(f"Vector search failed, using document preview fallback: {exc}")
 
         passages: List[Dict[str, Any]] = []
         if memories:
@@ -153,6 +216,16 @@ class DocumentChatService:
                     "snippet": (mem.get("content", "")[:200] + "...") if len(mem.get("content", "")) > 200 else mem.get("content", ""),
                 })
         else:
+            passages = self._rank_pg_chunks(
+                document_id=document_id,
+                user_id=user_id,
+                filename=filename,
+                query=retrieval_query,
+                k=10,
+                start_index=1,
+            )
+
+        if not passages:
             # Fallback: extract preview directly from document service
             try:
                 preview = self._doc_service.get_document_preview(document_id, user_id)
@@ -315,21 +388,26 @@ Provide a detailed, executive-grade, thoroughly cited Markdown answer with brack
                 retrieval_query = f"{last_user} {clean_q}".strip()
 
         # 4. Retrieve chunks across all selected documents
-        store = ResearchMemoryStore(user_id=user_id)
+        store = (
+            ResearchMemoryStore(settings=self._settings, user_id=user_id)
+            if self._use_chroma()
+            else None
+        )
         passages: List[Dict[str, Any]] = []
         p_idx = 1
 
         for did, drow in doc_rows.items():
             fname = os.path.basename((drow.get("original_filename", "document")).replace("\\", "/"))
             mems = []
-            try:
-                mems = store.search_memories(
-                    query=retrieval_query,
-                    k=6,
-                    document_id=did,
-                )
-            except Exception as exc:
-                logger.warning(f"Multi-doc memory search failed for {did}: {exc}")
+            if store is not None:
+                try:
+                    mems = store.search_memories(
+                        query=retrieval_query,
+                        k=6,
+                        document_id=did,
+                    )
+                except Exception as exc:
+                    logger.warning(f"Multi-doc memory search failed for {did}: {exc}")
             if mems:
                 for mem in mems:
                     meta = mem.get("metadata") or {}
@@ -344,22 +422,34 @@ Provide a detailed, executive-grade, thoroughly cited Markdown answer with brack
                     })
                     p_idx += 1
             else:
-                try:
-                    prev = self._doc_service.get_document_preview(did, user_id)
-                    txt = prev.get("preview_text") or ""
-                    if txt:
-                        passages.append({
-                            "index": p_idx,
-                            "document_id": did,
-                            "filename": fname,
-                            "page_number": 1,
-                            "section": "Excerpt",
-                            "text": txt[:2000],
-                            "snippet": txt[:200] + "...",
-                        })
-                        p_idx += 1
-                except Exception:
-                    pass
+                pg_passages = self._rank_pg_chunks(
+                    document_id=did,
+                    user_id=user_id,
+                    filename=fname,
+                    query=retrieval_query,
+                    k=6,
+                    start_index=p_idx,
+                )
+                if pg_passages:
+                    passages.extend(pg_passages)
+                    p_idx += len(pg_passages)
+                else:
+                    try:
+                        prev = self._doc_service.get_document_preview(did, user_id)
+                        txt = prev.get("preview_text") or ""
+                        if txt:
+                            passages.append({
+                                "index": p_idx,
+                                "document_id": did,
+                                "filename": fname,
+                                "page_number": 1,
+                                "section": "Excerpt",
+                                "text": txt[:2000],
+                                "snippet": txt[:200] + "...",
+                            })
+                            p_idx += 1
+                    except Exception:
+                        pass
 
         # 5. Build comparative context + conversation history
         context_blocks = []

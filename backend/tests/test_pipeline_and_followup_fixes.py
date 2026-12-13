@@ -649,3 +649,131 @@ class TestLowRamProductionSafeguards:
         assert ResearchMemoryService(settings=prod_local)._use_chroma() is False
         assert ResearchMemoryService(settings=prod_cloud)._use_chroma() is True
         assert ResearchMemoryService(settings=dev_local)._use_chroma() is True
+
+    def test_monitoring_service_skips_chromadb_in_low_ram_production(self, monkeypatch, tmp_path: Path) -> None:
+        import builtins
+        from app.services.monitoring_service import MonitoringService
+
+        monkeypatch.setenv("APP_ENV", "production")
+        monkeypatch.delenv("CHROMA_API_KEY", raising=False)
+        monkeypatch.delenv("ENABLE_LOCAL_CHROMA", raising=False)
+
+        real_import = builtins.__import__
+
+        def guard_chromadb(name, *args, **kwargs):
+            if name == "chromadb" or name.startswith("chromadb."):
+                raise AssertionError("chromadb must not be imported by MonitoringService in low-RAM production")
+            return real_import(name, *args, **kwargs)
+
+        monkeypatch.setattr(builtins, "__import__", guard_chromadb)
+
+        prod_settings = Settings.from_env(
+            env={
+                "APP_ENV": "production",
+                "SHARE_SECRET": "x" * 32,
+                "DATABASE_URL": "",
+                "REPORTS_DIR": str(tmp_path / "reports"),
+                "CHROMA_DIR": str(tmp_path / "chroma"),
+            }
+        )
+        svc = MonitoringService(settings=prod_settings)
+        infra = {c.id: c for c in svc.get_infrastructure(force_refresh=True)}
+        storage = svc.get_storage()
+
+        assert infra["chromadb"].status == "operational"
+        assert "Low-RAM Production" in infra["chromadb"].details.get("storage_mode", "")
+        assert "Low-RAM Production" in storage.chromadb.get("storage_mode", "")
+
+    def test_document_chat_and_upload_skip_chromadb_in_low_ram_production(self, monkeypatch, tmp_path: Path) -> None:
+        from app.services.document_chat_service import DocumentChatService
+        from app.services.research_memory_service import ResearchMemoryService
+
+        prod_settings = Settings.from_env(
+            env={
+                "APP_ENV": "production",
+                "SHARE_SECRET": "x" * 32,
+                "DATABASE_URL": "",
+                "REPORTS_DIR": str(tmp_path / "reports"),
+                "CHROMA_DIR": str(tmp_path / "chroma"),
+            }
+        )
+        mem_svc = ResearchMemoryService(settings=prod_settings)
+        monkeypatch.setattr(
+            "app.services.research_memory_service.ResearchMemoryStore",
+            MagicMock(side_effect=AssertionError("ResearchMemoryStore must not be constructed in low-RAM prod")),
+        )
+        assert mem_svc.add_document_chunks(
+            user_id="u1",
+            document_id="d1",
+            filename="paper.pdf",
+            chunks=["chunk 1"],
+        ) == 0
+
+        repo = MagicMock()
+        repo.get_conversation.return_value = {"conversation_id": "conv-1"}
+        repo.get_messages.return_value = []
+        repo.add_message.side_effect = lambda **kw: {"message_id": "m1", "created_at": "2026-12-13", **kw}
+        doc_svc = MagicMock()
+        doc_svc.get_document.return_value = {"original_filename": "paper.pdf", "project_id": None}
+        chat_svc = MagicMock()
+        chat_svc.settings = prod_settings
+        chat_svc.provider_chain.return_value = ["gemini"]
+        chat_svc._build_llm.return_value.invoke.return_value = SimpleNamespace(
+            content="### Findings\n\nRanked PostgreSQL chunk answer [1]."
+        )
+
+        dc = DocumentChatService(
+            repository=repo,
+            document_service=doc_svc,
+            chat_service=chat_svc,
+            settings=prod_settings,
+        )
+        assert dc._use_chroma() is False
+        monkeypatch.setattr(
+            "app.services.document_chat_service.ResearchMemoryStore",
+            MagicMock(side_effect=AssertionError("DocumentChatService must not instantiate ResearchMemoryStore")),
+        )
+        monkeypatch.setattr(
+            "app.infrastructure.postgres_bridge.get_document_chunks",
+            lambda did, uid: [
+                {"content": "Unrelated filler paragraph.", "page_number": 1},
+                {"content": "CRISPR Cas9 off-target editing rate reduced to 0.2% in trials.", "page_number": 4},
+            ],
+        )
+
+        res = dc.chat_with_document(
+            user_id="u1",
+            document_id="d1",
+            question="What was the CRISPR off-target rate?",
+            conversation_id="conv-1",
+        )
+        assert "Ranked PostgreSQL chunk answer" in res["answer"]
+        assert res["citations"][0]["page_number"] == 4
+
+    @pytest.mark.asyncio
+    async def test_crawl4ai_scraper_extract_and_stream_respect_byte_limits(self) -> None:
+        import httpx
+        from unittest.mock import patch
+        from app.services.crawl4ai_scraper import Crawl4AIScraperService, _extract_html_text
+
+        giant_html = "<html><head><title>Big</title></head><body><p>" + ("A" * 600_000) + "</p><p>TAIL_MARKER</p></body></html>"
+        title, extracted = _extract_html_text(giant_html, max_chars=2000)
+        assert title == "Big"
+        assert "TAIL_MARKER" not in extracted
+
+        # Verify streamed download caps payload cleanly at max_html_bytes
+        big_body = "<html><body><p>" + ("Evidence token " * 8000) + "</p></body></html>"
+        transport = httpx.MockTransport(lambda req: httpx.Response(200, content=big_body.encode("utf-8")))
+        orig_client = httpx.AsyncClient
+
+        settings = Settings(scraper_max_chars_per_page=8000, app_env="production")
+        scraper = Crawl4AIScraperService(settings)
+        with patch(
+            "app.services.crawl4ai_scraper.httpx.AsyncClient",
+            side_effect=lambda *a, **kw: orig_client(*a, **{**kw, "transport": transport}),
+        ):
+            pages = await scraper._scrape_via_httpx(["https://example.com/huge"], max_html_bytes=1024)
+
+        assert len(pages) == 1
+        assert pages[0].success is True
+        assert len(pages[0].content) <= 1024

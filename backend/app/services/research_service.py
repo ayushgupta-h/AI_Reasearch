@@ -19,6 +19,8 @@ are identical to the original implementation.
 from __future__ import annotations
 
 import asyncio
+import ctypes
+import gc
 import os
 import queue
 import threading
@@ -110,6 +112,18 @@ def _get_pipeline_semaphore(settings: Settings) -> threading.Semaphore:
         return sem
 
 
+def _reclaim_memory() -> None:
+    """Trigger GC and return freed Linux glibc heap pages to the OS between runs."""
+    try:
+        gc.collect()
+        if os.name == "posix":
+            libc = ctypes.CDLL("libc.so.6")
+            if hasattr(libc, "malloc_trim"):
+                libc.malloc_trim(0)
+    except Exception:
+        pass
+
+
 class ResearchService:
     def __init__(
         self,
@@ -170,6 +184,7 @@ class ResearchService:
             event_queue.put(("error", self._error_payload(exc, research_id)))
         finally:
             event_queue.put(None)
+            _reclaim_memory()
 
     def _execute(
         self,

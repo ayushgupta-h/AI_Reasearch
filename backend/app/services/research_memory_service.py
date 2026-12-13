@@ -317,6 +317,8 @@ class ResearchMemoryService:
         project_id: Optional[str] = None,
     ) -> int:
         """Vectorize, encrypt, and index document chunks into persistent knowledge base."""
+        if not self._use_chroma():
+            return 0
         store = ResearchMemoryStore(
             settings=self._settings,
             user_id=user_id,
@@ -331,6 +333,8 @@ class ResearchMemoryService:
 
     def delete_document_chunks(self, *, user_id: str, document_id: str) -> int:
         """Purge indexed vector chunks for a deleted document."""
+        if not self._use_chroma():
+            return 0
         store = ResearchMemoryStore(
             settings=self._settings,
             user_id=user_id,

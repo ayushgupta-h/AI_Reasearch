@@ -36,6 +36,7 @@ from app.schemas.monitoring import (
     SystemOverview,
 )
 from app.telemetry.metrics import get_metrics
+from knowledge_base import is_local_chroma_allowed
 
 logger = get_logger("app.services.monitoring")
 
@@ -326,32 +327,42 @@ class MonitoringService:
         chroma_details: Dict[str, Any] = {}
 
         t0 = time.monotonic()
-        try:
-            import chromadb
-
-            chroma_dir = self._settings.chroma_dir
-            if chroma_dir.exists():
-                client = chromadb.PersistentClient(path=str(chroma_dir))
-                colls = client.list_collections()
-                total_items = 0
-                for c in colls:
-                    try:
-                        total_items += c.count()
-                    except Exception:
-                        pass
-                chroma_lat = round((time.monotonic() - t0) * 1000, 2)
-                chroma_status = "operational"
-                chroma_details["storage_mode"] = "Persistent Client (Local On-Disk)"
-                chroma_details["collections_count"] = len(colls)
-                chroma_details["total_vectors"] = total_items
-                chroma_details["location"] = "./chroma_db"
-            else:
-                chroma_status = "not_configured"
-                chroma_details["note"] = "Chroma directory does not exist yet"
-        except Exception as exc:
+        if not (
+            self._settings.chroma_api_key
+            and self._settings.chroma_tenant
+            and self._settings.chroma_database
+        ) and not is_local_chroma_allowed():
             chroma_lat = round((time.monotonic() - t0) * 1000, 2)
-            chroma_status = "unavailable"
-            chroma_err = redact(str(exc))
+            chroma_status = "operational"
+            chroma_details["storage_mode"] = "Lightweight Lexical RAG + PostgreSQL (Low-RAM Production)"
+            chroma_details["note"] = "Local ChromaDB bypassed in low-RAM production mode"
+        else:
+            try:
+                import chromadb
+
+                chroma_dir = self._settings.chroma_dir
+                if chroma_dir.exists():
+                    client = chromadb.PersistentClient(path=str(chroma_dir))
+                    colls = client.list_collections()
+                    total_items = 0
+                    for c in colls:
+                        try:
+                            total_items += c.count()
+                        except Exception:
+                            pass
+                    chroma_lat = round((time.monotonic() - t0) * 1000, 2)
+                    chroma_status = "operational"
+                    chroma_details["storage_mode"] = "Persistent Client (Local On-Disk)"
+                    chroma_details["collections_count"] = len(colls)
+                    chroma_details["total_vectors"] = total_items
+                    chroma_details["location"] = "./chroma_db"
+                else:
+                    chroma_status = "not_configured"
+                    chroma_details["note"] = "Chroma directory does not exist yet"
+            except Exception as exc:
+                chroma_lat = round((time.monotonic() - t0) * 1000, 2)
+                chroma_status = "unavailable"
+                chroma_err = redact(str(exc))
 
         cards.append(
             InfrastructureCard(
@@ -1050,23 +1061,36 @@ class MonitoringService:
                 pg_info = {"status": "unavailable", "connected": False, "error": redact(str(exc))}
 
         # ChromaDB collections
-        try:
-            import chromadb
+        if not (
+            self._settings.chroma_api_key
+            and self._settings.chroma_tenant
+            and self._settings.chroma_database
+        ) and not is_local_chroma_allowed():
+            chroma_info = {
+                "status": "operational",
+                "collection_count": 0,
+                "total_vectors": 0,
+                "collections": [],
+                "storage_mode": "Lightweight Lexical RAG + PostgreSQL (Low-RAM Production)",
+            }
+        else:
+            try:
+                import chromadb
 
-            chroma_dir = self._settings.chroma_dir
-            if chroma_dir.exists():
-                client = chromadb.PersistentClient(path=str(chroma_dir))
-                colls = client.list_collections()
-                total_chunks = sum(c.count() for c in colls)
-                chroma_info = {
-                    "status": "operational",
-                    "collection_count": len(colls),
-                    "total_vectors": total_chunks,
-                    "collections": [c.name for c in colls][:10],
-                    "path": "./chroma_db",
-                }
-        except Exception as exc:
-            chroma_info = {"status": "unavailable", "error": redact(str(exc))}
+                chroma_dir = self._settings.chroma_dir
+                if chroma_dir.exists():
+                    client = chromadb.PersistentClient(path=str(chroma_dir))
+                    colls = client.list_collections()
+                    total_chunks = sum(c.count() for c in colls)
+                    chroma_info = {
+                        "status": "operational",
+                        "collection_count": len(colls),
+                        "total_vectors": total_chunks,
+                        "collections": [c.name for c in colls][:10],
+                        "path": "./chroma_db",
+                    }
+            except Exception as exc:
+                chroma_info = {"status": "unavailable", "error": redact(str(exc))}
 
         # Local storage files
         try:
