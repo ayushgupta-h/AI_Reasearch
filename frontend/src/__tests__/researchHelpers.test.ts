@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { deriveStages, findApprovalRequest, asList, normalizeSession } from '../pages/shared';
 import { formatChatMarkdown, extractCitedNumbers } from '../components/ResearchChatMessage';
 import { cleanComparisonText, normalizeComparisonSections } from '../lib/comparisonHelpers';
+import { parseMarkdownToResearchReport } from '../lib/parseResearchReport';
+import { sanitizeReportContent } from '../components/ReportViewer';
 import type { ComparisonDimension } from '../api/types';
 import type { SSEMessage } from '../lib/sse';
 
@@ -159,5 +161,58 @@ describe('report comparison cleaning & general-category normalization', () => {
 
     const finished = deriveStages(events, true);
     expect(finished.every((s) => s.status === 'done')).toBe(true);
+  });
+});
+
+describe('research report parser & sanitizer freeze fixes', () => {
+  it('parses reports containing multiple H1 headings inside section bodies without hanging', () => {
+    const markdown = [
+      '# tell me what is DNA and RNA',
+      '',
+      '## Key Findings',
+      '',
+      '# Illumina',
+      'Sequencing platforms read DNA and RNA bases rapidly.',
+      '',
+      '# DNA and RNA Analysis Market Size',
+      '- Clinical diagnostics adoption increased.',
+      '1. Automated extraction workflows.',
+      '---',
+      'Additional paragraph after rule.',
+    ].join('\n');
+
+    const parsed = parseMarkdownToResearchReport({ topic: 'DNA and RNA', markdown });
+    expect(parsed.title).toBe('tell me what is DNA and RNA');
+    expect(parsed.sections).toHaveLength(1);
+    const headings = parsed.sections[0].blocks
+      .filter((b): b is { type: 'h3'; text: string } => typeof b !== 'string' && b.type === 'h3')
+      .map((b) => b.text);
+    expect(headings).toEqual(['Illumina', 'DNA and RNA Analysis Market Size']);
+  });
+
+  it('strips leading YAML frontmatter while keeping Markdown body between horizontal rules', () => {
+    const raw = [
+      '---',
+      'title: "DNA and RNA"',
+      'critic_score: 9/10',
+      '---',
+      '',
+      '# DNA and RNA',
+      '',
+      'First section paragraph.',
+      '',
+      '---',
+      '',
+      'Important findings between two horizontal rules.',
+      '',
+      '---',
+      '',
+      'Final section paragraph.',
+    ].join('\n');
+
+    const cleaned = sanitizeReportContent(raw);
+    expect(cleaned).not.toContain('critic_score: 9/10');
+    expect(cleaned).toContain('Important findings between two horizontal rules.');
+    expect(cleaned).toContain('Final section paragraph.');
   });
 });

@@ -58,6 +58,7 @@ function parseBlocks(rawBody: string): ResearchReportBlock[] {
   let i = 0;
 
   while (i < lines.length) {
+    const startI = i;
     const line = lines[i];
     const trimmed = line.trim();
 
@@ -102,10 +103,10 @@ function parseBlocks(rawBody: string): ResearchReportBlock[] {
       continue;
     }
 
-    // Subheadings (### or ####)
-    const h3Match = /^#{3,6}\s+(.+)$/.exec(trimmed);
-    if (h3Match) {
-      blocks.push({ type: 'h3', text: h3Match[1].trim() });
+    // Headings inside section bodies (# through ######)
+    const headingMatch = /^#{1,6}\s+(.+)$/.exec(trimmed);
+    if (headingMatch) {
+      blocks.push({ type: 'h3', text: headingMatch[1].trim() });
       i += 1;
       continue;
     }
@@ -203,7 +204,13 @@ function parseBlocks(rawBody: string): ResearchReportBlock[] {
       i += 1;
     }
     const paraText = paraLines.join(' ').trim();
-    if (paraText) blocks.push({ type: 'p', text: paraText });
+    if (paraText) {
+      blocks.push({ type: 'p', text: paraText });
+    } else if (i === startI) {
+      // Guarantee forward progress on any unhandled line token so parsing can never infinite-loop.
+      blocks.push({ type: 'p', text: trimmed });
+      i += 1;
+    }
   }
 
   return blocks;

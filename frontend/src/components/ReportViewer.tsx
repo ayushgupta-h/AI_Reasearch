@@ -56,9 +56,14 @@ export function sanitizeReportContent(raw: string): string {
 
   let text = raw.trim();
 
-  // 1. Remove YAML frontmatter if fenced by ---
+  // 1. Remove YAML frontmatter if fenced by --- (only strip mid-doc blocks that look like YAML key: value pairs)
   text = text.replace(/^---\s*\n[\s\S]*?\n---\s*\n?/g, '');
-  text = text.replace(/\n---\s*\n[\s\S]*?\n---\s*\n?/g, '\n\n');
+  text = text.replace(/\n---\s*\n([\s\S]*?)\n---\s*\n?/g, (match, inner: string) => {
+    const innerLines = inner.split('\n').map((l) => l.trim()).filter(Boolean);
+    const looksLikeFrontmatter =
+      innerLines.length > 0 && innerLines.every((l) => /^[a-z0-9_ -]+:\s*/i.test(l));
+    return looksLikeFrontmatter ? '\n\n' : match;
+  });
 
   // 2. Remove loose un-fenced metadata lines (title: "...", generated_at: "...", etc.)
   const metadataRegex =
