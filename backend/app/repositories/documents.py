@@ -380,7 +380,21 @@ class DocumentRepository:
                 "ORDER BY updated_at DESC",
                 (owner_id,),
             )
-        return [dict(r) for r in rows]
+        by_id: Dict[str, Dict[str, Any]] = {
+            str(r["conversation_id"]): dict(r) for r in rows
+        }
+        try:
+            from app.infrastructure.postgres_bridge import list_conversations_pg
+
+            for pg_row in list_conversations_pg(owner_id, document_id=document_id):
+                cid = str(pg_row.get("conversation_id") or "")
+                if cid and cid not in by_id:
+                    by_id[cid] = dict(pg_row)
+        except Exception:
+            pass
+        merged = list(by_id.values())
+        merged.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        return merged
 
     def get_conversation(self, conversation_id: str, owner_id: str) -> Optional[Dict[str, Any]]:
         self.ensure_schema()
@@ -389,7 +403,14 @@ class DocumentRepository:
             "FROM document_conversations WHERE conversation_id = ? AND owner_id = ?",
             (conversation_id, owner_id),
         )
-        return dict(row) if row else None
+        if row:
+            return dict(row)
+        try:
+            from app.infrastructure.postgres_bridge import get_conversation_pg
+
+            return get_conversation_pg(conversation_id, owner_id)
+        except Exception:
+            return None
 
     def delete_conversation(self, conversation_id: str, owner_id: str) -> bool:
         self.ensure_schema()
@@ -401,7 +422,14 @@ class DocumentRepository:
             "DELETE FROM document_conversations WHERE conversation_id = ? AND owner_id = ?",
             (conversation_id, owner_id),
         )
-        return affected > 0
+        pg_deleted = False
+        try:
+            from app.infrastructure.postgres_bridge import delete_conversation_pg
+
+            pg_deleted = delete_conversation_pg(conversation_id, owner_id)
+        except Exception:
+            pass
+        return affected > 0 or pg_deleted
 
     def add_message(
         self,
@@ -447,7 +475,14 @@ class DocumentRepository:
             "ORDER BY created_at ASC LIMIT ?",
             (conversation_id, owner_id, limit),
         )
-        return [dict(r) for r in rows]
+        if rows:
+            return [dict(r) for r in rows]
+        try:
+            from app.infrastructure.postgres_bridge import get_messages_pg
+
+            return get_messages_pg(conversation_id, owner_id, limit=limit)
+        except Exception:
+            return []
 
 
 __all__ = ["DocumentRepository"]

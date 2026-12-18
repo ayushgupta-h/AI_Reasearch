@@ -106,7 +106,7 @@ export function ProjectsPage() {
         JSON.stringify(projMessages.slice(-40))
       );
     } catch (_) {}
-    projChatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    projChatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [projMessages, projChatBusy, activeViewProjectId]);
 
   const sendProjectQuestion = async (customText?: string) => {
@@ -134,7 +134,16 @@ export function ProjectsPage() {
         { id: `pa-${Date.now()}`, role: 'assistant', content: String(reply) },
       ]);
     } catch (err) {
-      toast.push(apiError(err), 'error');
+      const msg = apiError(err);
+      toast.push(msg, 'error');
+      setProjMessages((prev) => [
+        ...prev,
+        {
+          id: `pa-err-${Date.now()}`,
+          role: 'assistant',
+          content: `> **Project Chat Error:** Could not generate a reply right now (${msg}). Please try again.`,
+        },
+      ]);
     } finally {
       setProjChatBusy(false);
     }

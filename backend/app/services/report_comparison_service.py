@@ -140,8 +140,19 @@ class ReportComparisonService:
         elif preview_data and preview_data.get("full_text"):
             full_text = preview_data["full_text"]
         else:
-            # Fallback: read directly from document bytes or preview
+            # Fallback: try PostgreSQL chunks, preview_text, then raw storage bytes
             full_text = doc.get("preview_text") or ""
+            if not full_text:
+                try:
+                    pg_chunks = postgres_bridge.get_document_chunks(document_id, user_id) or []
+                    if pg_chunks:
+                        full_text = "\n\n".join(
+                            f"--- Page {ch.get('page_number', i + 1)} ---\n{ch.get('content', '')}"
+                            for i, ch in enumerate(pg_chunks)
+                            if ch.get("content")
+                        )
+                except Exception:
+                    pass
             if not full_text:
                 try:
                     data, _ = self._document_service.download(document_id, user_id)
@@ -659,18 +670,46 @@ Produce a structured comparative analysis as a JSON object with this exact schem
             if last_user:
                 retrieval_query = f"{last_user} {retrieval_query}".strip()
 
-        # Re-extract both reports for full grounding context
-        rep_a = self.extract_report(comp["report_a_id"], comp["report_a_type"], user_id)
-        rep_b = self.extract_report(comp["report_b_id"], comp["report_b_type"], user_id)
-
-        # Retrieve relevant passages from Report A and Report B
-        passages_a = self._retrieve_relevant_passages(rep_a, retrieval_query, max_k=5, label="Report A")
-        passages_b = self._retrieve_relevant_passages(rep_b, retrieval_query, max_k=5, label="Report B")
-
-        context_a = "\n\n".join(f"[Report A: {p['section']}]\n{p['passage']}" for p in passages_a)
-        context_b = "\n\n".join(f"[Report B: {p['section']}]\n{p['passage']}" for p in passages_b)
-
+        # Re-extract both reports cleanly, falling back to persisted comparison dimensions on restart/deletion
         analysis_meta = comp.get("analysis_json") or {}
+        dims = analysis_meta.get("dimensions") or []
+
+        def _fallback_report(side_key: str, default_title: str) -> Dict[str, Any]:
+            secs: List[Dict[str, str]] = []
+            content_key = "report_a_content" if side_key == "a" else "report_b_content"
+            for dim in dims:
+                if not isinstance(dim, dict):
+                    continue
+                txt = str(dim.get(content_key) or "").strip()
+                if txt:
+                    secs.append({"heading": str(dim.get("title") or "Overview"), "content": txt})
+            summary_txt = str(analysis_meta.get("executive_summary") or "").strip()
+            if not secs and summary_txt:
+                secs.append({"heading": "Executive Summary", "content": summary_txt})
+            return {
+                "title": default_title,
+                "sections": secs or [{"heading": "Overview", "content": f"Summary of {default_title}."}],
+            }
+
+        try:
+            rep_a = self.extract_report(comp["report_a_id"], comp["report_a_type"], user_id)
+        except Exception as exc:
+            logger.warning(f"Report A re-extraction unavailable for comparison chat; using stored analysis: {exc}")
+            rep_a = _fallback_report("a", str(comp.get("report_a_title") or "Report A"))
+
+        try:
+            rep_b = self.extract_report(comp["report_b_id"], comp["report_b_type"], user_id)
+        except Exception as exc:
+            logger.warning(f"Report B re-extraction unavailable for comparison chat; using stored analysis: {exc}")
+            rep_b = _fallback_report("b", str(comp.get("report_b_title") or "Report B"))
+
+        # Retrieve relevant passages from Report A and Report B (bounded for TPM safety)
+        passages_a = self._retrieve_relevant_passages(rep_a, retrieval_query, max_k=4, label="Report A")
+        passages_b = self._retrieve_relevant_passages(rep_b, retrieval_query, max_k=4, label="Report B")
+
+        context_a = "\n\n".join(f"[Report A: {p['section']}]\n{str(p['passage'])[:850]}" for p in passages_a)[:3500]
+        context_b = "\n\n".join(f"[Report B: {p['section']}]\n{str(p['passage'])[:850]}" for p in passages_b)[:3500]
+
         comp_summary = str(analysis_meta.get("executive_summary") or "").strip()
         key_diffs = comp.get("differences_json") or analysis_meta.get("key_differences") or []
         diff_lines = [
@@ -684,7 +723,7 @@ Produce a structured comparative analysis as a JSON object with this exact schem
                 "PRIOR COMPARATIVE AUDIT BRIEF:\n"
                 + (f"Executive Summary: {comp_summary}\n" if comp_summary else "")
                 + ("Key Differences:\n" + "\n".join(diff_lines) if diff_lines else "")
-            )
+            )[:1500]
 
         system_prompt = (
             "You are Quest, a principal comparative research analyst extracting and answering "

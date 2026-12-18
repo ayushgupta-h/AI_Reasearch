@@ -257,36 +257,37 @@ class DocumentChatService:
             except Exception as exc:
                 logger.warning(f"Fallback text extraction failed: {exc}")
 
-        # 5. Build prompt
+        # 5. Build prompt with bounded excerpts & structured multi-turn history
         context_blocks = []
-        for p in passages:
+        for p in passages[:8]:
             context_blocks.append(
-                f"[PASSAGE {p['index']}] (Document: '{p['filename']}', Page {p['page_number']}, Section: {p['section']}):\n{p['text']}"
+                f"[PASSAGE {p['index']}] (Document: '{p['filename']}', Page {p['page_number']}, Section: {p['section']}):\n{str(p['text'])[:1100]}"
             )
-        context_str = "\n\n".join(context_blocks) if context_blocks else "No relevant document passages found."
+        context_str = "\n\n".join(context_blocks)[:8000] if context_blocks else "No relevant document passages found."
 
-        history_str = ""
-        if prior_messages:
-            lines = []
-            for m in prior_messages[-6:]:
-                lines.append(f"{m['role'].capitalize()}: {m['content']}")
-            history_str = "\n".join(lines)
+        history_turns = [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in prior_messages[-6:]
+            if m.get("content")
+        ]
 
         user_prompt = f"""DOCUMENT CONTEXT:
 ========================================
 {context_str}
 ========================================
 
-PREVIOUS CONVERSATION CONTEXT:
-{history_str or "No previous context."}
-
 USER QUESTION:
 {clean_q}
 
 Provide a detailed, executive-grade, thoroughly cited Markdown answer with bracketed citations [1], [2] referencing the source passages above:"""
 
-        # 6. Execute completion via LLM fallback chain
-        answer, provider = self._execute_chat(DOCUMENT_CHAT_SYSTEM_PROMPT, user_prompt, passages=passages)
+        # 6. Execute completion via resilient ChatService multi-turn fallback chain
+        answer, provider = self._execute_chat(
+            DOCUMENT_CHAT_SYSTEM_PROMPT,
+            user_prompt,
+            passages=passages,
+            history=history_turns or None,
+        )
 
         # 7. Identify active citations
         active_citations = []
@@ -451,33 +452,36 @@ Provide a detailed, executive-grade, thoroughly cited Markdown answer with brack
                     except Exception:
                         pass
 
-        # 5. Build comparative context + conversation history
+        # 5. Build comparative context + structured conversation history
         context_blocks = []
-        for p in passages:
+        for p in passages[:8]:
             context_blocks.append(
-                f"[PASSAGE {p['index']}] (Document: '{p['filename']}', Page {p['page_number']}):\n{p['text']}"
+                f"[PASSAGE {p['index']}] (Document: '{p['filename']}', Page {p['page_number']}):\n{str(p['text'])[:1000]}"
             )
-        context_str = "\n\n".join(context_blocks) if context_blocks else "No passages found."
+        context_str = "\n\n".join(context_blocks)[:8000] if context_blocks else "No passages found."
 
-        history_str = ""
-        if prior_messages:
-            lines = [f"{m['role'].capitalize()}: {m['content']}" for m in prior_messages[-6:]]
-            history_str = "\n".join(lines)
+        history_turns = [
+            {"role": str(m.get("role") or "user"), "content": str(m.get("content") or "")}
+            for m in prior_messages[-6:]
+            if m.get("content")
+        ]
 
         user_prompt = f"""DOCUMENTS COMPARATIVE CONTEXT:
 ========================================
 {context_str}
 ========================================
 
-PREVIOUS CONVERSATION CONTEXT:
-{history_str or "No previous context."}
-
 USER QUESTION:
 {clean_q}
 
 Provide a detailed, executive-grade comparative Markdown analysis with structured headings, comparison tables where helpful, and bracketed citations [1], [2]:"""
 
-        answer, provider = self._execute_chat(MULTI_DOC_SYSTEM_PROMPT, user_prompt, passages=passages)
+        answer, provider = self._execute_chat(
+            MULTI_DOC_SYSTEM_PROMPT,
+            user_prompt,
+            passages=passages,
+            history=history_turns or None,
+        )
 
         active_citations = []
         for p in passages:
@@ -585,52 +589,44 @@ Provide a detailed, executive-grade comparative Markdown analysis with structure
         system_prompt: str,
         user_prompt: str,
         passages: Optional[List[Dict[str, Any]]] = None,
+        history: Optional[List[Dict[str, str]]] = None,
     ) -> Tuple[str, str]:
-        """Invoke LLM chain with custom system prompt and return (reply, provider)."""
-        errors = []
-        for provider in self._chat_service.provider_chain():
-            models_to_try: List[Optional[str]] = [None]
-            if provider == "gemini":
-                models_to_try = [self._settings.gemini_model]
-                for fallback_m in ("gemini-2.0-flash", "gemini-1.5-flash"):
-                    if fallback_m not in models_to_try:
-                        models_to_try.append(fallback_m)
-
-            for model_cand in models_to_try:
-                for attempt in range(2):
-                    try:
-                        llm = self._chat_service._build_llm(provider, model_override=model_cand)
-                        res = llm.invoke([("system", system_prompt), ("user", user_prompt)])
-                        content = res.content
-                        if isinstance(content, list):
-                            content = "\n".join(
-                                (b.get("text") if isinstance(b, dict) and b.get("text") else str(b))
-                                for b in content
-                            )
-                        reply = str(content).strip()
-                        if reply:
-                            return reply, provider
-                    except Exception as exc:
-                        err_msg = str(exc).lower()
-                        is_quota = any(
-                            m in err_msg
-                            for m in ("429", "resource_exhausted", "quota")
+        """Delegate multi-turn chat to ChatService's resilient failover chain."""
+        if isinstance(self._chat_service, ChatService):
+            try:
+                reply, provider = self._chat_service.complete_messages(
+                    system_prompt,
+                    user_prompt,
+                    history=history,
+                )
+                if reply:
+                    return reply, provider
+            except Exception as exc:
+                logger.warning(f"document_chat.provider_chain_failed: {redact(exc)[:140]}")
+        else:
+            # Compatibility path for unit tests that pass a MagicMock mocking provider_chain() + _build_llm()
+            messages: List[Tuple[str, str]] = [("system", system_prompt)]
+            for turn in (history or [])[-6:]:
+                content_t = str(turn.get("content") or "").strip()
+                if content_t:
+                    role_t = "assistant" if str(turn.get("role") or "").lower() == "assistant" else "user"
+                    messages.append((role_t, content_t[:1800]))
+            messages.append(("user", user_prompt))
+            for provider in self._chat_service.provider_chain():
+                try:
+                    llm = self._chat_service._build_llm(provider)
+                    res = llm.invoke(messages)
+                    content = res.content
+                    if isinstance(content, list):
+                        content = "\n".join(
+                            (b.get("text") if isinstance(b, dict) and b.get("text") else str(b))
+                            for b in content
                         )
-                        if is_quota:
-                            break
-                        is_transient = any(
-                            m in err_msg
-                            for m in (
-                                "504", "503", "502", "deadline", "timeout", "timed out", "temporarily unavailable"
-                            )
-                        )
-                        if is_transient and attempt == 0:
-                            import time
-                            time.sleep(2.0)
-                            continue
-                        logger.warning(f"document_chat.provider_failed: {provider} - {exc}")
-                        errors.append(f"{provider}: {redact(exc)[:100]}")
-                        break
+                    reply = str(content).strip()
+                    if reply:
+                        return reply, provider
+                except Exception as exc:
+                    logger.warning(f"document_chat.mock_provider_failed: {provider} - {redact(exc)[:100]}")
 
         if passages:
             return self._extractive_fallback(passages, user_prompt)

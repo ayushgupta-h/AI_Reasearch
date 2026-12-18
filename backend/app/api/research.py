@@ -185,25 +185,25 @@ def _build_session_chat_context(container: Any, session_id: str, owner_id: str) 
             pass
 
     if report_text:
-        blocks.append(f"GENERATED RESEARCH REPORT:\n{report_text[:14000]}")
+        blocks.append(f"GENERATED RESEARCH REPORT:\n{report_text[:7500]}")
 
     sources = sess.get("search_results_raw") or sess.get("sources") or []
     if not sources:
         try:
             src_rows, _ = container.source_service.list_sources(
-                owner_id=owner_id, session_id=session_id, limit=15
+                owner_id=owner_id, session_id=session_id, limit=10
             )
             sources = src_rows or []
         except Exception:
             sources = []
     if sources:
         src_lines = []
-        for idx, src in enumerate(sources[:15], start=1):
+        for idx, src in enumerate(sources[:10], start=1):
             if not isinstance(src, dict):
                 continue
             title = str(src.get("title") or src.get("url") or f"Source {idx}").strip()
             url = str(src.get("url") or "").strip()
-            snippet = str(src.get("snippet") or src.get("content") or "")[:240].strip()
+            snippet = str(src.get("snippet") or src.get("content") or "")[:160].strip()
             line = f"[{idx}] {title}" + (f" ({url})" if url else "")
             if snippet:
                 line += f" — {snippet}"
@@ -214,7 +214,7 @@ def _build_session_chat_context(container: Any, session_id: str, owner_id: str) 
     claims = sess.get("claims") or sess.get("claim_verification_results") or []
     if claims:
         claim_lines = []
-        for cl in claims[:15]:
+        for cl in claims[:10]:
             if not isinstance(cl, dict):
                 continue
             txt = str(cl.get("text") or cl.get("claim_text") or "").strip()
@@ -224,7 +224,7 @@ def _build_session_chat_context(container: Any, session_id: str, owner_id: str) 
         if claim_lines:
             blocks.append("EXTRACTED & VERIFIED CLAIMS:\n" + "\n".join(claim_lines))
 
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks)[:10_000]
 
 
 def _build_project_chat_context(
@@ -247,17 +247,26 @@ def _build_project_chat_context(
         ]
         if proj_sessions:
             sess_blocks = []
-            for s in proj_sessions[:6]:
+            for s in proj_sessions[:5]:
                 sid = str(s.get("id") or s.get("session_id") or "")
                 title = str(s.get("title") or s.get("topic") or s.get("query") or sid)
                 status = str(s.get("status") or "unknown")
-                excerpt = str(s.get("report_content") or s.get("final_report") or "")[:1800].strip()
+                excerpt = str(s.get("report_content") or s.get("final_report") or "")[:1200].strip()
+                if not excerpt and sid:
+                    try:
+                        full_s = container.sessions.get_session(sid, user_id=owner_id)
+                        if isinstance(full_s, dict):
+                            excerpt = str(
+                                full_s.get("report_content") or full_s.get("final_report") or ""
+                            )[:1200].strip()
+                    except Exception:
+                        pass
                 if not excerpt and s.get("saved_report_path"):
                     try:
                         fname = Path(str(s["saved_report_path"])).name
                         resolved = container.reports.resolve_path(fname, user_id=owner_id)
                         if resolved.is_file():
-                            excerpt = resolved.read_text(encoding="utf-8", errors="ignore")[:1800].strip()
+                            excerpt = resolved.read_text(encoding="utf-8", errors="ignore")[:1200].strip()
                     except Exception:
                         pass
                 entry = f"• Session '{title}' [{status}]"
@@ -270,12 +279,12 @@ def _build_project_chat_context(
 
     try:
         docs_res = container.documents.list_documents(
-            owner_id, project_id=project_id, limit=8
+            owner_id, project_id=project_id, limit=6
         )
         docs = docs_res[0] if isinstance(docs_res, tuple) else (docs_res or [])
         if docs:
             doc_blocks = []
-            for idx, doc in enumerate(docs[:6], start=1):
+            for idx, doc in enumerate(docs[:4], start=1):
                 if not isinstance(doc, dict):
                     continue
                 did = str(doc.get("document_id") or doc.get("id") or "")
@@ -285,35 +294,56 @@ def _build_project_chat_context(
                     prev = container.documents.get_document_preview(did, owner_id)
                     pages = prev.get("pages") or []
                     if pages:
-                        preview_txt = " ".join(str(p.get("text") or "")[:700] for p in pages[:2])
+                        preview_txt = " ".join(str(p.get("text") or "")[:600] for p in pages[:2])
                     elif prev.get("preview_text"):
-                        preview_txt = str(prev["preview_text"])[:1400]
+                        preview_txt = str(prev["preview_text"])[:1200]
                 except Exception:
                     pass
+                if not preview_txt and did:
+                    try:
+                        from app.infrastructure.postgres_bridge import get_document_chunks
+
+                        pg_chunks = get_document_chunks(did, owner_id) or []
+                        if pg_chunks:
+                            preview_txt = " ".join(
+                                str(ch.get("content") or "")[:400] for ch in pg_chunks[:3]
+                            ).strip()
+                    except Exception:
+                        pass
                 doc_blocks.append(
-                    f"[DOC {idx}: {name}]\n{preview_txt.strip() or 'Metadata indexed (no text preview available).'}"
+                    f"[DOC {idx}: {name}]\n{preview_txt[:1200].strip() or 'Metadata indexed (no text preview available).'}"
                 )
             blocks.append("PROJECT REFERENCE DOCUMENTS:\n" + "\n\n".join(doc_blocks))
     except Exception:
         pass
 
     try:
-        from app.services.research_memory_store import ResearchMemoryStore
+        from knowledge_base import is_local_chroma_allowed
 
-        store = ResearchMemoryStore(user_id=owner_id, project_id=project_id)
-        mems = store.search_memories(query=question, k=6) or []
-        if mems:
-            mem_lines = [
-                f"[MEMORY {i}] {str(m.get('content') or '')[:600]}"
-                for i, m in enumerate(mems, start=1)
-                if m.get("content")
-            ]
-            if mem_lines:
-                blocks.append("RETRIEVED PROJECT PASSAGES:\n" + "\n".join(mem_lines))
+        settings_obj = getattr(container, "settings", None)
+        has_cloud = bool(
+            settings_obj
+            and getattr(settings_obj, "chroma_api_key", "")
+            and getattr(settings_obj, "chroma_tenant", "")
+            and getattr(settings_obj, "chroma_database", "")
+        )
+        if has_cloud or is_local_chroma_allowed(settings_obj):
+            from app.services.research_memory_store import ResearchMemoryStore
+
+            store = ResearchMemoryStore(settings=settings_obj, user_id=owner_id, project_id=project_id)
+            mems = store.search_memories(query=question, k=6) or []
+            if mems:
+                mem_lines = [
+                    f"[MEMORY {i}] {str(m.get('content') or '')[:500]}"
+                    for i, m in enumerate(mems, start=1)
+                    if m.get("content")
+                ]
+                if mem_lines:
+                    blocks.append("RETRIEVED PROJECT PASSAGES:\n" + "\n".join(mem_lines))
     except Exception:
         pass
 
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks)[:10_000]
 
 
 @router.post(

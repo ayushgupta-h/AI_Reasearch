@@ -244,3 +244,61 @@ def test_deterministic_fallback_produces_five_general_categories_without_page_ma
     assert "--- Page 1 ---" not in serialized
     assert "Not specified in Report A" not in serialized
 
+
+def test_comparison_chat_survives_missing_underlying_files_and_supports_followup(monkeypatch):
+    """Verify dual-report chat and follow-ups fall back to stored dimensions if underlying reports fail."""
+    from unittest.mock import MagicMock
+    from app.config import Settings
+    from app.errors import NotFoundError
+    from app.infrastructure import postgres_bridge
+    from app.services.report_comparison_service import ReportComparisonService
+
+    fake_comp = {
+        "comparison_id": "cmp_fallback_1",
+        "owner_id": "u1",
+        "report_a_id": "doc_a",
+        "report_a_type": "uploaded",
+        "report_a_title": "Report Alpha",
+        "report_b_id": "sess_b",
+        "report_b_type": "generated",
+        "report_b_title": "Report Beta",
+        "analysis_json": {
+            "executive_summary": "Alpha focuses on vision transformers while Beta focuses on decoder LLMs.",
+            "dimensions": [
+                {
+                    "dimension_id": "key_differences",
+                    "title": "Key Differences",
+                    "report_a_content": "Vision attention benchmark details.",
+                    "report_b_content": "Decoder scaling laws analysis.",
+                }
+            ],
+        },
+        "differences_json": [{"category": "Scope", "description": "Vision vs Text"}],
+    }
+    saved_msgs: list[dict] = []
+    monkeypatch.setattr(postgres_bridge, "get_report_comparison", lambda cid, uid: fake_comp)
+    monkeypatch.setattr(postgres_bridge, "list_comparison_messages", lambda cid, uid: list(saved_msgs))
+    monkeypatch.setattr(postgres_bridge, "save_comparison_message", lambda m: saved_msgs.append(m))
+
+    mock_chat = MagicMock()
+    mock_chat.complete_messages.return_value = ("Grounded dual-report answer.", "groq")
+
+    svc = ReportComparisonService(
+        settings=Settings(),
+        chat_service=mock_chat,
+        document_service=MagicMock(),
+        session_service=MagicMock(),
+        report_service=MagicMock(),
+    )
+    monkeypatch.setattr(svc, "extract_report", MagicMock(side_effect=NotFoundError("ephemeral file gone")))
+
+    res1 = svc.chat("cmp_fallback_1", "u1", "Compare their main focus areas.")
+    assert res1["message"] == "Grounded dual-report answer."
+    assert len(saved_msgs) == 2
+
+    res2 = svc.chat("cmp_fallback_1", "u1", "Elaborate on the first one.")
+    assert res2["message"] == "Grounded dual-report answer."
+    _, kwargs = mock_chat.complete_messages.call_args
+    assert kwargs.get("history") is not None
+    assert len(kwargs["history"]) == 2
+

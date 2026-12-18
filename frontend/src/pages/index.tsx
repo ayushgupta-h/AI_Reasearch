@@ -759,7 +759,16 @@ function SessionView({ sessionId }: { sessionId: string }) {
         (data as { reply?: string; response?: string; answer?: string; content?: string; message?: string })?.message;
       setFollowUps((f) => [...f, { id: `a${Date.now()}`, role: 'assistant', content: String(text || 'No reply.') }]);
     } catch (e) {
-      toast.push(apiError(e), 'error');
+      const msg = apiError(e);
+      toast.push(msg, 'error');
+      setFollowUps((f) => [
+        ...f,
+        {
+          id: `a-err-${Date.now()}`,
+          role: 'assistant',
+          content: `> **Follow-up Error:** Could not generate a reply right now (${msg}). Please try again.`,
+        },
+      ]);
     } finally { setChatBusy(false); }
   };
 

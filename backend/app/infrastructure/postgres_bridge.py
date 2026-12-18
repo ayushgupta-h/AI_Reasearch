@@ -878,6 +878,113 @@ def persist_message(row: Dict[str, Any]) -> None:
         logger.warning(f"Failed to persist chat message to PostgreSQL: {exc}")
 
 
+def list_conversations_pg(
+    owner_id: str, document_id: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    engine = _get_engine()
+    if not engine:
+        return []
+    init_postgres_schema()
+    try:
+        with engine.connect() as conn:
+            if document_id:
+                rows = conn.execute(
+                    text(
+                        "SELECT conversation_id, owner_id, document_id, project_id, title, created_at, updated_at "
+                        "FROM app_document_conversations "
+                        "WHERE owner_id = :oid AND document_id = :did "
+                        "ORDER BY updated_at DESC"
+                    ),
+                    {"oid": owner_id, "did": document_id},
+                ).mappings().fetchall()
+            else:
+                rows = conn.execute(
+                    text(
+                        "SELECT conversation_id, owner_id, document_id, project_id, title, created_at, updated_at "
+                        "FROM app_document_conversations "
+                        "WHERE owner_id = :oid "
+                        "ORDER BY updated_at DESC"
+                    ),
+                    {"oid": owner_id},
+                ).mappings().fetchall()
+            return [dict(r) for r in rows]
+    except Exception as exc:
+        logger.warning(f"Failed to list conversations from PostgreSQL: {exc}")
+        return []
+
+
+def get_conversation_pg(conversation_id: str, owner_id: str) -> Optional[Dict[str, Any]]:
+    engine = _get_engine()
+    if not engine:
+        return None
+    init_postgres_schema()
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT conversation_id, owner_id, document_id, project_id, title, created_at, updated_at "
+                    "FROM app_document_conversations "
+                    "WHERE conversation_id = :cid AND owner_id = :oid"
+                ),
+                {"cid": conversation_id, "oid": owner_id},
+            ).mappings().fetchone()
+            return dict(row) if row else None
+    except Exception as exc:
+        logger.warning(f"Failed to fetch conversation from PostgreSQL: {exc}")
+        return None
+
+
+def get_messages_pg(
+    conversation_id: str, owner_id: str, limit: int = 50
+) -> List[Dict[str, Any]]:
+    engine = _get_engine()
+    if not engine:
+        return []
+    init_postgres_schema()
+    try:
+        with engine.connect() as conn:
+            rows = conn.execute(
+                text(
+                    "SELECT message_id, conversation_id, owner_id, role, content, citations_json, created_at "
+                    "FROM app_document_chat_messages "
+                    "WHERE conversation_id = :cid AND owner_id = :oid "
+                    "ORDER BY created_at ASC LIMIT :lim"
+                ),
+                {"cid": conversation_id, "oid": owner_id, "lim": int(limit)},
+            ).mappings().fetchall()
+            return [dict(r) for r in rows]
+    except Exception as exc:
+        logger.warning(f"Failed to fetch conversation messages from PostgreSQL: {exc}")
+        return []
+
+
+def delete_conversation_pg(conversation_id: str, owner_id: str) -> bool:
+    engine = _get_engine()
+    if not engine:
+        return False
+    init_postgres_schema()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "DELETE FROM app_document_chat_messages "
+                    "WHERE conversation_id = :cid AND owner_id = :oid"
+                ),
+                {"cid": conversation_id, "oid": owner_id},
+            )
+            res = conn.execute(
+                text(
+                    "DELETE FROM app_document_conversations "
+                    "WHERE conversation_id = :cid AND owner_id = :oid"
+                ),
+                {"cid": conversation_id, "oid": owner_id},
+            )
+            return bool(res.rowcount and res.rowcount > 0)
+    except Exception as exc:
+        logger.warning(f"Failed to delete conversation from PostgreSQL: {exc}")
+        return False
+
+
 # ── Knowledge Base Aggregation ───────────────────────────────────────────────
 
 def get_knowledge_stats(user_id: str) -> Dict[str, int]:

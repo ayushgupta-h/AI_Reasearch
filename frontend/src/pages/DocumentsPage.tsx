@@ -168,7 +168,7 @@ function DocumentChatWorkspace({
 
   // Scroll to bottom of message thread
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }, [messages, sending]);
 
   // Scroll to highlighted citation passage in left panel
@@ -251,11 +251,20 @@ function DocumentChatWorkspace({
       }
     } catch (err: any) {
       const msg = apiError(err);
-      if (msg.toLowerCase().includes('failed to fetch')) {
-        toast.push('Server connection timed out or is warming up. Please try again.', 'error');
-      } else {
-        toast.push(msg, 'error');
-      }
+      const friendly = msg.toLowerCase().includes('failed to fetch')
+        ? 'Server connection timed out or is warming up. Please try again.'
+        : msg;
+      toast.push(friendly, 'error');
+      setMessages((prev) => [
+        ...prev,
+        {
+          message_id: `asst-err-${Date.now()}`,
+          role: 'assistant',
+          content: `> **Document Chat Error:** Could not generate a reply right now (${friendly}). Please try again.`,
+          citations: [],
+          created_at: new Date().toISOString(),
+        },
+      ]);
     } finally {
       setSending(false);
     }

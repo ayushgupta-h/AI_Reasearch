@@ -820,10 +820,17 @@ export function ResearchComposer({ variant = 'hero', disabled, onSubmit, submitL
     return id;
   };
 
+  const hero = variant === 'hero';
+  const minChars = hero ? 3 : 1;
+
   const submit = async () => {
     setError(null);
-    if (!query.trim() || query.trim().length < 3) {
-      setError('Please enter a research question (at least 3 characters).');
+    if (!query.trim() || query.trim().length < minChars) {
+      setError(
+        hero
+          ? 'Please enter a research question (at least 3 characters).'
+          : 'Please enter a follow-up question.'
+      );
       return;
     }
     setBusy(true);
@@ -846,8 +853,7 @@ export function ResearchComposer({ variant = 'hero', disabled, onSubmit, submitL
   };
 
   const activeModeMeta = RESEARCH_MODES.find((m) => m.id === researchMode) ?? RESEARCH_MODES[0];
-  const hero = variant === 'hero';
-  const canSend = query.trim().length >= 3 && !disabled && !busy;
+  const canSend = query.trim().length >= minChars && !disabled && !busy;
 
   return (
     <div className={cn('w-full', hero && 'mx-auto max-w-[740px]')}>

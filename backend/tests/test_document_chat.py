@@ -152,6 +152,17 @@ def test_document_preview_and_chat_flow(test_setup):
 
     conv_id = cdata["conversation_id"]
 
+    # 3b. Follow-up turn sends prior history in conversation
+    followup_res = client.post(
+        f"/documents/{doc_id}/chat",
+        json={
+            "question": "Can you elaborate on that?",
+            "conversation_id": cdata["conversation_id"],
+        },
+    )
+    assert followup_res.status_code == 200
+    assert followup_res.json()["conversation_id"] == cdata["conversation_id"]
+
     # 4. List conversations
     convs_res = client.get(f"/documents/{doc_id}/conversations")
     assert convs_res.status_code == 200
@@ -163,7 +174,7 @@ def test_document_preview_and_chat_flow(test_setup):
     hist_res = client.get(f"/documents/{doc_id}/conversations/{conv_id}")
     assert hist_res.status_code == 200
     hdata = hist_res.json()
-    assert len(hdata["messages"]) == 2  # 1 user + 1 assistant
+    assert len(hdata["messages"]) == 4  # 2 user + 2 assistant turns
     assert hdata["messages"][0]["role"] == "user"
     assert hdata["messages"][1]["role"] == "assistant"
 

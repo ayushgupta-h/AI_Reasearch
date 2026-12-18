@@ -91,3 +91,38 @@ class TestChatFallback:
 
         reply, _ = service.complete("Hello")
         assert reply == "first\nsecond"
+
+    def test_caps_context_and_history_sizes(self) -> None:
+        service = ChatService(_settings(GEMINI_API_KEY="g"))
+        huge_context = "A" * 15000
+        msgs = service._build_messages(
+            system_prompt="System Base",
+            user_prompt="Follow up?",
+            context=huge_context,
+            history=[{"role": "user", "content": "B" * 3000}],
+        )
+        assert msgs[0] == ("system", "System Base")
+        assert msgs[1][0] == "system"
+        assert len(msgs[1][1]) < 10200
+        assert msgs[2][0] == "user"
+        assert len(msgs[2][1]) == 1800
+        assert msgs[3] == ("user", "Follow up?")
+
+    def test_groq_falls_back_to_secondary_model_on_413(self) -> None:
+        service = ChatService(_settings(GROQ_API_KEY="r"))
+        seen_models: list[str | None] = []
+
+        def build(provider: str, model_override: str | None = None):
+            seen_models.append(model_override)
+            llm = MagicMock()
+            if len(seen_models) == 1:
+                llm.invoke.side_effect = RuntimeError("413 Payload Too Large")
+            else:
+                llm.invoke.return_value = MagicMock(content="ok from smaller groq model")
+            return llm
+
+        service._build_llm = build
+        reply, prov = service.complete("Summarize")
+        assert prov == "groq"
+        assert reply == "ok from smaller groq model"
+        assert len(seen_models) >= 2

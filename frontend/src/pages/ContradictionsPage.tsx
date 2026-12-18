@@ -154,7 +154,7 @@ export function ContradictionsPage() {
   // Smoothly keep new chat turns in view
   useEffect(() => {
     if (chatMessages.length > 0 || chatBusy) {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
     }
   }, [chatMessages.length, chatBusy]);
 
@@ -254,7 +254,20 @@ export function ContradictionsPage() {
       };
       setChatMessages((prev) => [...prev, asstMsg]);
     } catch (err) {
-      toast.push('Failed to get answer: ' + apiError(err), 'error');
+      const msg = apiError(err);
+      toast.push('Failed to get answer: ' + msg, 'error');
+      setChatMessages((prev) => [
+        ...prev,
+        {
+          message_id: `asst-err-${Date.now()}`,
+          comparison_id: activeComparison.comparison_id,
+          owner_id: '',
+          role: 'assistant',
+          content: `> **Comparison Chat Error:** Could not generate a reply right now (${msg}). Please try again.`,
+          citations: [],
+          created_at: new Date().toISOString(),
+        },
+      ]);
     } finally {
       setChatBusy(false);
     }

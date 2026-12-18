@@ -84,7 +84,7 @@ class ChatService:
     @staticmethod
     def _normalize_history(
         history: Optional[Sequence[Dict[str, str]]],
-        limit: int = 10,
+        limit: int = 8,
     ) -> List[Tuple[str, str]]:
         turns: List[Tuple[str, str]] = []
         if not history:
@@ -97,7 +97,7 @@ class ChatService:
             if not content:
                 continue
             role = "assistant" if raw_role == "assistant" else "user"
-            turns.append((role, content[:6000]))
+            turns.append((role, content[:1800]))
         return turns
 
     def _build_messages(
@@ -110,10 +110,11 @@ class ChatService:
     ) -> List[Tuple[str, str]]:
         messages: List[Tuple[str, str]] = [("system", system_prompt)]
         if context and context.strip():
+            trimmed_ctx = context.strip()[:10_000]
             messages.append((
                 "system",
                 "WORKSPACE RESEARCH CONTEXT (cite accurately and flag any gaps):\n\n"
-                + context.strip(),
+                + trimmed_ctx,
             ))
         messages.extend(self._normalize_history(history))
         messages.append(("user", user_prompt))
@@ -191,11 +192,16 @@ class ChatService:
         last_exc = None
         supports_override = "model_override" in inspect.signature(self._build_llm).parameters
         models_to_try: List[Optional[str]] = [None]
-        if provider == "gemini" and supports_override:
-            models_to_try = [self._settings.gemini_model]
-            for fallback_m in ("gemini-2.0-flash", "gemini-1.5-flash"):
-                if fallback_m not in models_to_try:
-                    models_to_try.append(fallback_m)
+        if supports_override:
+            if provider == "gemini":
+                models_to_try = [self._settings.gemini_model]
+                if "gemini-2.0-flash" not in models_to_try:
+                    models_to_try.append("gemini-2.0-flash")
+            elif provider == "groq":
+                models_to_try = [self._settings.groq_model]
+                for fallback_m in ("llama-3.1-8b-instant", "llama-3.3-70b-versatile"):
+                    if fallback_m not in models_to_try:
+                        models_to_try.append(fallback_m)
 
         for model_cand in models_to_try:
             for attempt in range(2):
@@ -215,12 +221,16 @@ class ChatService:
                 except Exception as exc:
                     last_exc = exc
                     err_text = str(exc).lower()
-                    is_quota = any(
+                    is_non_retryable = any(
                         m in err_text
-                        for m in ("429", "resource_exhausted", "quota")
+                        for m in (
+                            "401", "403", "404", "413", "429",
+                            "resource_exhausted", "quota", "model_decommissioned",
+                            "request too large", "payload too large",
+                        )
                     )
-                    if is_quota:
-                        # Skip retrying this exhausted model and try the next candidate model
+                    if is_non_retryable:
+                        # Skip retrying this failing/exhausted model and try the next candidate
                         break
                     is_transient = any(
                         m in err_text
@@ -229,7 +239,7 @@ class ChatService:
                         )
                     )
                     if is_transient and attempt == 0:
-                        time.sleep(1.5)
+                        time.sleep(1.0)
                         continue
                     break
 
@@ -250,11 +260,23 @@ class ChatService:
         if provider == "groq":
             from langchain_groq import ChatGroq
 
-            return ChatGroq(model=self._settings.groq_model, temperature=0.35)
+            return ChatGroq(
+                model=model_override or self._settings.groq_model,
+                api_key=self._settings.groq_api_key,
+                temperature=0.35,
+                timeout=25,
+                max_retries=1,
+            )
         if provider == "mistral":
             from langchain_mistralai import ChatMistralAI
 
-            return ChatMistralAI(model=self._settings.mistral_model, temperature=0.35)
+            return ChatMistralAI(
+                model=model_override or self._settings.mistral_model,
+                api_key=self._settings.mistral_api_key,
+                temperature=0.35,
+                timeout=25,
+                max_retries=1,
+            )
         if provider == "gemini":
             from langchain_google_genai import ChatGoogleGenerativeAI
 
@@ -262,7 +284,7 @@ class ChatService:
                 model=model_override or self._settings.gemini_model,
                 google_api_key=self._settings.gemini_api_key,
                 temperature=0.35,
-                max_retries=2,
-                timeout=60,
+                max_retries=0,
+                timeout=25,
             )
         raise ValueError(f"Unsupported provider: {provider}")
