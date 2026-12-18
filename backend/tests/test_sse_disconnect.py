@@ -151,4 +151,25 @@ async def test_sentinel_terminates_the_stream(service) -> None:
 
     assert any("one" in frame for frame in frames)
     assert any("two" in frame for frame in frames)
-    assert "Pipeline execution complete." in frames[-1]
+    assert "event: error" in frames[-1]
+    assert "stream_incomplete" in frames[-1]
+
+
+@pytest.mark.asyncio
+async def test_complete_event_terminates_stream_cleanly(service) -> None:
+    def fake_run(**kwargs):
+        kwargs["event_queue"].put(("progress", "one"))
+        kwargs["event_queue"].put(("complete", {"final_report": "ok"}))
+        kwargs["event_queue"].put(None)
+
+    service.run_blocking = fake_run  # type: ignore[assignment]
+
+    frames = [
+        frame
+        async for frame in service.stream(ResearchRunRequest(topic="Complete topic"), None)
+    ]
+
+    assert any("one" in frame for frame in frames)
+    assert "event: complete" in frames[-1]
+    assert "Research report successfully generated." in frames[-1]
+    assert "stream_incomplete" not in frames[-1]
