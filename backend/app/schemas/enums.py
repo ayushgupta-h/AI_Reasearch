@@ -15,6 +15,7 @@ from enum import Enum
 class LLMProvider(str, Enum):
     GROQ = "groq"
     GEMINI = "gemini"
+    OPENROUTER = "openrouter"
     MISTRAL = "mistral"
     HUGGINGFACE = "huggingface"
 

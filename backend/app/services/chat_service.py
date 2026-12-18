@@ -14,10 +14,11 @@ import inspect
 import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
-from app.config import PROVIDER_ORDER, Settings
+from app.config import Settings
 from app.errors import LLMProviderError
 from app.observability import get_logger, redact
 from gateway_provider import GATEWAY_PROVIDER, GatewayChatModel
+from openrouter_provider import OPENROUTER_FALLBACK_MODELS, get_openrouter_llm
 
 logger = get_logger("app.services.chat")
 
@@ -72,11 +73,11 @@ class ChatService:
 
     def provider_chain(self) -> List[str]:
         """Providers with configured credentials, preferred order first."""
-        configured = [
-            provider
-            for provider in PROVIDER_ORDER
-            if self._settings.provider_api_key(provider)
-        ]
+        configured = list(self._settings.configured_providers())
+        preferred = (self._settings.default_provider or "").strip().lower()
+        if preferred in configured:
+            configured.remove(preferred)
+            configured.insert(0, preferred)
         if self._settings.gateway_ready:
             configured.insert(0, GATEWAY_PROVIDER)
         return configured or [self._settings.default_provider]
@@ -202,6 +203,15 @@ class ChatService:
                 for fallback_m in ("llama-3.1-8b-instant", "llama-3.3-70b-versatile"):
                     if fallback_m not in models_to_try:
                         models_to_try.append(fallback_m)
+            elif provider == "openrouter":
+                models_to_try = [self._settings.openrouter_model]
+                added = 0
+                for fallback_m in OPENROUTER_FALLBACK_MODELS:
+                    if fallback_m not in models_to_try:
+                        models_to_try.append(fallback_m)
+                        added += 1
+                    if added >= 2:
+                        break
 
         for model_cand in models_to_try:
             for attempt in range(2):
@@ -221,10 +231,19 @@ class ChatService:
                 except Exception as exc:
                     last_exc = exc
                     err_text = str(exc).lower()
+                    is_auth_error = any(
+                        m in err_text
+                        for m in (
+                            "401", "403", "invalid_api_key", "invalid api key", "unauthenticated"
+                        )
+                    )
+                    if is_auth_error:
+                        # An invalid/revoked key fails for every model on this provider.
+                        raise exc
                     is_non_retryable = any(
                         m in err_text
                         for m in (
-                            "401", "403", "404", "413", "429",
+                            "402", "404", "413", "429", "insufficient credits",
                             "resource_exhausted", "quota", "model_decommissioned",
                             "request too large", "payload too large",
                         )
@@ -257,6 +276,14 @@ class ChatService:
             from hf_provider import get_hf_llm
 
             return get_hf_llm()
+        if provider == "openrouter":
+            return get_openrouter_llm(
+                model=model_override or self._settings.openrouter_model,
+                api_key=self._settings.openrouter_api_key,
+                base_url=self._settings.openrouter_base_url,
+                temperature=0.35,
+                timeout=30.0,
+            )
         if provider == "groq":
             from langchain_groq import ChatGroq
 

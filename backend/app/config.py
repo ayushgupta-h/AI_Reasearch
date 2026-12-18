@@ -45,6 +45,7 @@ __all__ = [
     "SESSIONS_DB",
     "CHROMA_KEY_FILE",
     "PROVIDER_ORDER",
+    "FALLBACK_PROVIDER_ORDER",
     "DEFAULT_LLM_PROVIDER",
     "GATEWAY_ENABLED",
     "GATEWAY_CONFIG",
@@ -60,6 +61,13 @@ __all__ = [
 
 APP_VERSION = "1.0.0"
 PROVIDER_ORDER: tuple[str, ...] = ("gemini", "groq", "mistral", "huggingface")
+FALLBACK_PROVIDER_ORDER: tuple[str, ...] = (
+    "gemini",
+    "groq",
+    "openrouter",
+    "mistral",
+    "huggingface",
+)
 VALID_ENVIRONMENTS = ("development", "staging", "production", "test")
 
 # ── .env bootstrap (exactly once per process) ───────────────────────────────
@@ -132,6 +140,18 @@ def _get(env: Mapping[str, str], *names: str, default: str = "") -> str:
         value = env.get(name)
         if value is not None and str(value).strip() != "":
             return str(value).strip()
+    return default
+
+
+def _get_secret(env: Mapping[str, str], *names: str, default: str = "") -> str:
+    """Read an API key or secret, stripping whitespace and accidental quotes."""
+    for name in names:
+        value = env.get(name)
+        if value is None:
+            continue
+        cleaned = str(value).strip().strip('"').strip("'").strip()
+        if cleaned:
+            return cleaned
     return default
 
 
@@ -285,10 +305,13 @@ class Settings:
     # LLM providers (secrets are excluded from repr)
     groq_api_key: str = field(default="", repr=False)
     gemini_api_key: str = field(default="", repr=False)
+    openrouter_api_key: str = field(default="", repr=False)
     mistral_api_key: str = field(default="", repr=False)
     hf_token: str = field(default="", repr=False)
     groq_model: str = "llama-3.3-70b-versatile"
     gemini_model: str = "gemini-2.0-flash"
+    openrouter_model: str = "openrouter/auto"
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
     mistral_model: str = "mistral-small-latest"
     hf_model: str = "mistral"
 
@@ -384,13 +407,15 @@ class Settings:
             source, "GATEWAY_ENABLED", default=raw_provider == "gateway"
         )
         if raw_provider == "gateway":
-            if _get(source, "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            if _get_secret(source, "GEMINI_API_KEY", "GOOGLE_API_KEY"):
                 raw_provider = "gemini"
-            elif _get(source, "GROQ_API_KEY"):
+            elif _get_secret(source, "GROQ_API_KEY"):
                 raw_provider = "groq"
+            elif _get_secret(source, "OPENROUTER_API_KEY"):
+                raw_provider = "openrouter"
             else:
                 raw_provider = "gemini"
-        elif raw_provider not in PROVIDER_ORDER:
+        elif raw_provider not in FALLBACK_PROVIDER_ORDER:
             raw_provider = "gemini"
 
         log_format = _get(source, "LOG_FORMAT", default="console").lower()
@@ -453,12 +478,17 @@ class Settings:
             ),
             share_secret=_get(source, "SHARE_SECRET", "CHROMA_ENCRYPTION_KEY"),
             share_token_ttl_hours=_get_int(source, "SHARE_TOKEN_TTL_HOURS", 168, 1, 8760),
-            groq_api_key=_get(source, "GROQ_API_KEY"),
-            gemini_api_key=_get(source, "GEMINI_API_KEY", "GOOGLE_API_KEY"),
-            mistral_api_key=_get(source, "MISTRAL_API_KEY"),
-            hf_token=_get(source, "HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN"),
+            groq_api_key=_get_secret(source, "GROQ_API_KEY"),
+            gemini_api_key=_get_secret(source, "GEMINI_API_KEY", "GOOGLE_API_KEY"),
+            openrouter_api_key=_get_secret(source, "OPENROUTER_API_KEY"),
+            mistral_api_key=_get_secret(source, "MISTRAL_API_KEY"),
+            hf_token=_get_secret(source, "HF_TOKEN", "HUGGINGFACEHUB_API_TOKEN"),
             groq_model=_get(source, "GROQ_MODEL", default="llama-3.3-70b-versatile"),
             gemini_model=_get(source, "GEMINI_MODEL", default="gemini-2.0-flash"),
+            openrouter_model=_get(source, "OPENROUTER_MODEL", default="openrouter/auto"),
+            openrouter_base_url=_get(
+                source, "OPENROUTER_BASE_URL", default="https://openrouter.ai/api/v1"
+            ).rstrip("/"),
             mistral_model=_get(source, "MISTRAL_MODEL", default="mistral-small-latest"),
             hf_model=_get(source, "HF_MODEL", default="mistral"),
             gateway_enabled=gateway_enabled,
@@ -585,15 +615,17 @@ class Settings:
         available = {
             "groq": bool(self.groq_api_key),
             "gemini": bool(self.gemini_api_key),
+            "openrouter": bool(self.openrouter_api_key),
             "mistral": bool(self.mistral_api_key),
             "huggingface": bool(self.hf_token),
         }
-        return tuple(p for p in PROVIDER_ORDER if available[p])
+        return tuple(p for p in FALLBACK_PROVIDER_ORDER if available[p])
 
     def provider_api_key(self, provider: str) -> str:
         return {
             "groq": self.groq_api_key,
             "gemini": self.gemini_api_key,
+            "openrouter": self.openrouter_api_key,
             "mistral": self.mistral_api_key,
             "huggingface": self.hf_token,
             "hf": self.hf_token,
@@ -603,6 +635,7 @@ class Settings:
         return {
             "groq": self.groq_model,
             "gemini": self.gemini_model,
+            "openrouter": self.openrouter_model,
             "mistral": self.mistral_model,
             "huggingface": self.hf_model,
             "hf": self.hf_model,
@@ -644,7 +677,7 @@ class Settings:
         if not self.configured_providers() and not self.gateway_ready:
             fatal.append(
                 "No LLM provider API key is configured "
-                "(set GROQ_API_KEY, GEMINI_API_KEY, MISTRAL_API_KEY or HF_TOKEN)."
+                "(set GROQ_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, MISTRAL_API_KEY or HF_TOKEN)."
             )
         if self.gateway_enabled and not self.gateway_ready:
             warnings.append(

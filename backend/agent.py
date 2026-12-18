@@ -24,6 +24,7 @@ from langchain_core.output_parsers import StrOutputParser, JsonOutputParser
 
 from tools import web_search, scrape_url, multi_source_search
 from hf_provider import get_hf_llm, is_hf_available
+from openrouter_provider import get_openrouter_llm
 
 load_dotenv()
 
@@ -33,44 +34,64 @@ logger = logging.getLogger(__name__)
 
 # ─── Provider Availability ───────────────────────────────────────────────────
 
-PROVIDER_ORDER = ["gemini", "groq", "mistral", "huggingface"]
+PROVIDER_ORDER = ["gemini", "groq", "openrouter", "mistral", "huggingface"]
+
+
+def _clean_env(name: str, default: str = "") -> str:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    return raw.strip().strip('"').strip("'").strip()
 
 
 def _provider_has_key(provider: str) -> bool:
     if provider == "gemini":
-        return bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"))
+        return bool(_clean_env("GEMINI_API_KEY") or _clean_env("GOOGLE_API_KEY"))
     if provider == "groq":
-        return bool(os.getenv("GROQ_API_KEY"))
+        return bool(_clean_env("GROQ_API_KEY"))
+    if provider == "openrouter":
+        return bool(_clean_env("OPENROUTER_API_KEY"))
     if provider == "mistral":
-        return bool(os.getenv("MISTRAL_API_KEY"))
+        return bool(_clean_env("MISTRAL_API_KEY"))
     if provider in ("huggingface", "hf"):
-        return bool(os.getenv("HF_TOKEN") or os.getenv("HUGGINGFACEHUB_API_TOKEN"))
+        return bool(_clean_env("HF_TOKEN") or _clean_env("HUGGINGFACEHUB_API_TOKEN"))
     return False
 
 
 def _build_llm_for_provider(provider: str, temperature: float = 0):
     cb = [TracedLLMCallbackHandler(default_provider=provider)]
     if provider in ("huggingface", "hf"):
-        model_key = os.getenv("HF_MODEL", "mistral")
+        model_key = _clean_env("HF_MODEL", "mistral")
         return get_hf_llm(model_key)
+    elif provider == "openrouter":
+        return get_openrouter_llm(
+            model=_clean_env("OPENROUTER_MODEL", "openrouter/auto"),
+            api_key=_clean_env("OPENROUTER_API_KEY"),
+            base_url=_clean_env("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+            temperature=temperature,
+            timeout=60.0,
+            callbacks=cb,
+        )
     elif provider == "groq":
         from langchain_groq import ChatGroq
         return ChatGroq(
-            model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            model=_clean_env("GROQ_MODEL", "llama-3.3-70b-versatile"),
+            api_key=_clean_env("GROQ_API_KEY"),
             temperature=temperature,
             callbacks=cb,
         )
     elif provider == "mistral":
         from langchain_mistralai import ChatMistralAI
         return ChatMistralAI(
-            model=os.getenv("MISTRAL_MODEL", "mistral-small-latest"),
+            model=_clean_env("MISTRAL_MODEL", "mistral-small-latest"),
+            api_key=_clean_env("MISTRAL_API_KEY"),
             temperature=temperature,
             callbacks=cb,
         )
     else:
         return ChatGoogleGenerativeAI(
-            model=os.getenv("GEMINI_MODEL", "gemini-2.0-flash"),
-            google_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+            model=_clean_env("GEMINI_MODEL", "gemini-2.0-flash"),
+            google_api_key=_clean_env("GEMINI_API_KEY") or _clean_env("GOOGLE_API_KEY"),
             temperature=temperature,
             max_retries=3,
             timeout=120,

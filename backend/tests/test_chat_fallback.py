@@ -126,3 +126,69 @@ class TestChatFallback:
         assert prov == "groq"
         assert reply == "ok from smaller groq model"
         assert len(seen_models) >= 2
+
+    def test_falls_back_to_openrouter_after_gemini_and_groq_401(self) -> None:
+        service = ChatService(
+            _settings(
+                GEMINI_API_KEY="bad-gem",
+                GROQ_API_KEY="bad-groq",
+                OPENROUTER_API_KEY="sk-or-valid",
+            )
+        )
+        attempts: list[tuple[str, str | None]] = []
+
+        def build(provider: str, model_override: str | None = None):
+            attempts.append((provider, model_override))
+            llm = MagicMock()
+            if provider in ("gemini", "groq"):
+                llm.invoke.side_effect = RuntimeError("Error code: 401 - {'error': {'message': 'Invalid API Key'}}")
+            else:
+                llm.invoke.return_value = MagicMock(content="grounded reply from openrouter")
+            return llm
+
+        service._build_llm = build
+        reply, prov = service.complete("Summarize findings")
+
+        assert prov == "openrouter"
+        assert reply == "grounded reply from openrouter"
+        # 401 must short-circuit secondary model retries on the same provider
+        assert [p for p, _ in attempts] == ["gemini", "groq", "openrouter"]
+
+    def test_openrouter_preferred_when_default_provider_and_model_fallback_on_429(self) -> None:
+        service = ChatService(
+            _settings(
+                LLM_PROVIDER="openrouter",
+                GEMINI_API_KEY="g",
+                OPENROUTER_API_KEY="sk-or-valid",
+                OPENROUTER_MODEL="custom/primary-model",
+            )
+        )
+        assert service.provider_chain()[0] == "openrouter"
+
+        seen_models: list[str | None] = []
+
+        def build(provider: str, model_override: str | None = None):
+            seen_models.append(model_override)
+            llm = MagicMock()
+            if len(seen_models) == 1:
+                llm.invoke.side_effect = RuntimeError("OpenRouter error 429: rate limit")
+            else:
+                llm.invoke.return_value = MagicMock(content="ok from backup openrouter model")
+            return llm
+
+        service._build_llm = build
+        reply, prov = service.complete("Compare studies")
+        assert prov == "openrouter"
+        assert reply == "ok from backup openrouter model"
+        assert seen_models[:2] == ["custom/primary-model", "openrouter/auto"]
+
+    def test_settings_strips_surrounding_quotes_from_api_keys(self) -> None:
+        settings = _settings(
+            GEMINI_API_KEY=' "AIzaTestKey" ',
+            GROQ_API_KEY="'gsk_test_123'",
+            OPENROUTER_API_KEY=' "sk-or-v1-xyz" ',
+        )
+        assert settings.gemini_api_key == "AIzaTestKey"
+        assert settings.groq_api_key == "gsk_test_123"
+        assert settings.openrouter_api_key == "sk-or-v1-xyz"
+        assert settings.configured_providers() == ("gemini", "groq", "openrouter")

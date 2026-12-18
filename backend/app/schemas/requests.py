@@ -19,7 +19,7 @@ from app.config import get_settings
 from app.schemas.base import LongText, MediumText, Name
 from app.schemas.enums import ProjectStatus, ResearchPriority, SessionStatus
 
-ProviderName = Literal["groq", "gemini", "mistral", "huggingface"]
+ProviderName = Literal["groq", "gemini", "openrouter", "mistral", "huggingface"]
 ResearchMode = Literal["simple", "medium", "deep"]
 ExportFormat = Literal["pdf", "docx", "md", "txt"]
 CitationStyle = Literal["apa", "mla", "harvard"]
@@ -48,7 +48,7 @@ class ResearchRunRequest(BaseModel):
     )
     provider: ProviderName = Field(
         default_factory=lambda: get_settings().default_provider,  # type: ignore[arg-type]
-        description="LLM provider: 'groq', 'gemini', 'mistral', or 'huggingface'.",
+        description="LLM provider: 'groq', 'gemini', 'openrouter', 'mistral', or 'huggingface'.",
         examples=["groq"],
     )
     max_revisions: int = Field(
