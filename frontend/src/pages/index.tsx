@@ -3,7 +3,7 @@ import { motion } from 'framer-motion';
 import { Link, Navigate, NavLink, Outlet, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  Activity, AlertTriangle, Brain, Check, FileDown, FileText, Files, FolderKanban, GitCompare, History,
+  AlertTriangle, Brain, Check, FileDown, FileText, Files, FolderKanban, GitCompare, History,
   Loader2, LogOut, Menu, MessageSquare, PanelLeftClose, PanelLeftOpen, Pencil, Plus, RefreshCw, Search,
   Settings, Trash2, X,
 } from 'lucide-react';
@@ -34,7 +34,6 @@ const LandingPage = lazy(() => import('./LandingPage').then((m) => ({ default: m
 const ProjectsPage = lazy(() => import('./ProjectsPage').then((m) => ({ default: m.ProjectsPage })));
 const DocumentsPage = lazy(() => import('./DocumentsPage').then((m) => ({ default: m.DocumentsPage })));
 const ContradictionsPage = lazy(() => import('./ContradictionsPage').then((m) => ({ default: m.ContradictionsPage })));
-const SystemStatusPage = lazy(() => import('./SystemStatusPage').then((m) => ({ default: m.SystemStatusPage })));
 const SettingsPage = lazy(() => import('./SettingsPage').then((m) => ({ default: m.SettingsPage })));
 
 /* ============================================================
@@ -45,7 +44,6 @@ const NAV = [
   { to: '/app/projects', label: 'Projects', icon: FolderKanban },
   { to: '/app/documents', label: 'Documents', icon: Files },
   { to: '/app/contradictions', label: 'Report Comparison', icon: GitCompare },
-  { to: '/app/system', label: 'System Status', icon: Activity },
   { to: '/app/history', label: 'History', icon: History },
 ];
 
@@ -1295,7 +1293,7 @@ export function App() {
             <Route path="knowledge" element={<Navigate to="/app/documents" replace />} />
             <Route path="contradictions" element={<ContradictionsPage />} />
             <Route path="compare" element={<Navigate to="/app/contradictions" replace />} />
-            <Route path="system" element={<SystemStatusPage />} />
+            <Route path="system" element={<Navigate to="/app/new" replace />} />
             <Route path="settings" element={<SettingsPage />} />
           </Route>
 
