@@ -130,9 +130,9 @@ def _parse_markdown_table(lines: List[str]) -> Tuple[List[str], List[List[str]]]
         s = row_str.strip()
         if s.startswith("|"):
             s = s[1:]
-        if s.endswith("|"):
+        if s.endswith("|") and not s.endswith("\\|"):
             s = s[:-1]
-        return [c.strip() for c in s.split("|")]
+        return [c.replace("\\|", "|").strip() for c in re.split(r"(?<!\\)\|", s)]
 
     first_cells = split_row(lines[0])
     if len(lines) > 1:
@@ -701,8 +701,51 @@ def _export_txt(markdown_text: str, output_path: Path) -> Path:
 
 # ─── PDF Export (Academic Research Paper styling via ReportLab) ────────────
 
+_PDF_GLYPH_MAP = str.maketrans({
+    "₹": "INR ",
+    "→": "->",
+    "←": "<-",
+    "↔": "<->",
+    "⇒": "=>",
+    "≥": ">=",
+    "≤": "<=",
+    "≠": "!=",
+    "≈": "~",
+    "✓": "[v]",
+    "✔": "[v]",
+    "✅": "[v]",
+    "✗": "[x]",
+    "✘": "[x]",
+    "❌": "[x]",
+    "⚠": "[!]",
+    "▪": "-",
+    "▸": "-",
+    "‣": "-",
+    "…": "...",
+    "−": "-",
+    "\u00a0": " ",
+})
+
+_WINANSI_ALLOWED_PUNCT = set("–—‘’“”•·…€™®©°±×÷")
+
+
+def _pdf_safe_text(text: str) -> str:
+    """Normalize symbols and strip unsupported Unicode/emojis so Type1 Times-Roman never renders tofu squares."""
+    if not text:
+        return ""
+    normalized = text.translate(_PDF_GLYPH_MAP)
+    out_chars: List[str] = []
+    for ch in normalized:
+        code = ord(ch)
+        if code <= 0x00FF or ch in _WINANSI_ALLOWED_PUNCT or ch in "\x00\n\r\t":
+            out_chars.append(ch)
+    cleaned = "".join(out_chars)
+    return re.sub(r" {2,}", " ", cleaned)
+
+
 def _xml_escape(text: str) -> str:
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    safe = _pdf_safe_text(text)
+    return safe.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _format_inline_rl(text: str) -> str:
@@ -973,7 +1016,8 @@ def _export_pdf_reportlab(markdown_text: str, output_path: Path) -> Path:
     page_w, page_h = A4
     margin_x = 2.2 * cm
     margin_y = 2.4 * cm
-    short_header = (paper_title[:68] + "...") if len(paper_title) > 70 else paper_title
+    safe_title = _pdf_safe_text(paper_title)
+    short_header = (safe_title[:68] + "...") if len(safe_title) > 70 else safe_title
 
     def _draw_chrome(canvas, doc_obj, *, first_page: bool) -> None:
         canvas.saveState()

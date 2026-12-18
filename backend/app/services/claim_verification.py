@@ -64,6 +64,8 @@ class EvidencePassage:
     stance: str  # EvidenceStance value
     strength: float
     location: Optional[str] = None
+    doi: Optional[str] = None
+    source_type: str = "web"
 
 
 @dataclass
@@ -122,6 +124,57 @@ class ClaimExtractor:
         re.IGNORECASE,
     )
 
+    _NOISE_PREFIXES = re.compile(
+        r"^(?:source\s*:|query\s*:|url\s*:|title\s*:|https?://|={3,}|-{3,}|"
+        r"agree\s*&\s*join|sign in to|primary focus areas\s*:|sources analyzed\s*:|"
+        r"synthesis of findings for\b|note\s*:)",
+        re.IGNORECASE,
+    )
+
+    _NOISE_PHRASES = (
+        "there are a lot of them available",
+        "agree & join linkedin",
+        "sign in to view more content",
+        "you need to enable javascript",
+        "please enable cookies",
+        "click here to",
+        "read more about",
+    )
+
+    @classmethod
+    def _clean_source_text(cls, text: str) -> str:
+        """Strip RAG dividers, metadata lines, and raw markdown heading prefixes."""
+        cleaned_lines: List[str] = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if re.match(r"^[=\-_]{4,}(?:Query:.*)?$", line, re.IGNORECASE):
+                continue
+            if re.match(r"^(?:Query|Source|URL|Title|Publisher|Publication date)\s*:", line, re.IGNORECASE):
+                continue
+            if line.lower().startswith("synthesis of findings for "):
+                continue
+            line = re.sub(r"^#{1,6}\s+", "", line)
+            line = re.sub(r"^\d+\.\s+", "", line)
+            cleaned_lines.append(line)
+        return "\n".join(cleaned_lines)
+
+    @classmethod
+    def _is_noise_fragment(cls, text: str) -> bool:
+        """Return True for RAG metadata artifacts, login walls, or trivial fragments."""
+        stripped = (text or "").strip()
+        if len(stripped) < 12 or len(stripped) > 380:
+            return True
+        if len(stripped.split()) < 3:
+            return True
+        if cls._NOISE_PREFIXES.match(stripped):
+            return True
+        lower = stripped.lower()
+        if any(phrase in lower for phrase in cls._NOISE_PHRASES):
+            return True
+        return False
+
     def extract(
         self,
         text: str,
@@ -151,12 +204,17 @@ class ClaimExtractor:
         if not text or not text.strip():
             return []
 
+        cleaned_text = self._clean_source_text(text)
+        if not cleaned_text.strip():
+            return []
+
         claims: List[ExtractedClaim] = []
-        sentences = self._split_sentences(text)
+        seen_claims: set[str] = set()
+        sentences = self._split_sentences(cleaned_text)
 
         for sentence in sentences:
             sentence = sentence.strip()
-            if len(sentence) < 10:
+            if len(sentence) < 10 or self._is_noise_fragment(sentence):
                 continue
 
             # Skip opinion / recommendation / normative statements
@@ -171,12 +229,16 @@ class ClaimExtractor:
             parts = self._CONJUNCTION_SPLIT.split(sentence)
             for part in parts:
                 part = part.strip()
-                if len(part) < 10:
+                if len(part) < 10 or self._is_noise_fragment(part):
                     continue
                 if self._is_opinion(part):
                     continue
                 if not self._FACTUAL_SIGNALS.search(part):
                     continue
+                sig = re.sub(r"\s+", " ", part.lower())
+                if sig in seen_claims:
+                    continue
+                seen_claims.add(sig)
 
                 claims.append(
                     ExtractedClaim(
@@ -188,8 +250,8 @@ class ClaimExtractor:
                     )
                 )
 
-        # Limit to top 6 atomic claims to optimize pipeline throughput and stay within API rate limits
-        claims = claims[:6]
+        # Limit to top 8 atomic claims for clean coverage without noise
+        claims = claims[:8]
 
         logger.info(
             "claims.extracted",
@@ -277,12 +339,20 @@ class EvidenceAssociator:
             (c.claim_id, self._significant_terms(c.text)) for c in claims
         ]
 
-        enriched: List[EvidencePassage] = []
+        enriched_by_claim: Dict[str, List[EvidencePassage]] = {c.claim_id: [] for c in claims}
         seen_quotes: set = set()
+        seen_url_per_claim: Dict[str, set[str]] = {c.claim_id: set() for c in claims}
 
         for passage in evidence_passages:
             quote = self._get_quote(passage)
             if not quote or quote in seen_quotes:
+                continue
+            q_lower = quote.lower()
+            if (
+                "agree & join linkedin" in q_lower
+                or "sign in to view more content" in q_lower
+                or re.match(r"^[=\-]{6,}", quote)
+            ):
                 continue
             seen_quotes.add(quote)
 
@@ -291,7 +361,8 @@ class EvidenceAssociator:
 
             for claim_id, terms in claim_terms:
                 overlap = len(terms & passage_terms)
-                if overlap == 0:
+                min_overlap = 2 if len(terms) >= 5 else 1
+                if overlap < min_overlap:
                     continue
                 # Strength scales with overlap relative to claim complexity
                 strength = min(1.0, overlap / max(len(terms), 1))
@@ -305,22 +376,39 @@ class EvidenceAssociator:
             if not matched:
                 continue
 
-            # One passage may bear on more than one claim. Keep a side-aware
-            # row for each claim so no side loses its evidence during merge.
+            p_url = passage.get("source_url") or passage.get("url")
+            p_title = passage.get("source_title") or passage.get("title") or passage.get("source_name")
+            p_doi = passage.get("doi")
+            p_type = str(passage.get("source_type") or "web")
+
             for claim_id, strength, stance in matched:
-                enriched.append(
+                norm_url = str(p_url or "").strip().lower().rstrip("/")
+                if norm_url:
+                    if norm_url in seen_url_per_claim[claim_id]:
+                        continue
+                    seen_url_per_claim[claim_id].add(norm_url)
+                enriched_by_claim[claim_id].append(
                     EvidencePassage(
                         evidence_id=str(uuid.uuid4()),
                         claim_id=claim_id,
                         source_id=passage.get("source_id"),
-                        source_url=passage.get("url"),
-                        source_title=passage.get("title") or passage.get("source_name"),
+                        source_url=p_url,
+                        source_title=p_title,
                         quote=quote,
                         stance=stance,
                         strength=round(strength, 3),
                         location=passage.get("location"),
+                        doi=p_doi,
+                        source_type=p_type,
                     )
                 )
+
+        # Keep top 6 highest-strength passages per claim to prevent citation bloat
+        enriched: List[EvidencePassage] = []
+        for c in claims:
+            items = enriched_by_claim.get(c.claim_id, [])
+            items.sort(key=lambda ep: ep.strength, reverse=True)
+            enriched.extend(items[:6])
 
         logger.info(
             "evidence.associated",

@@ -261,8 +261,14 @@ def build_analyst_chain(model=None):
 WRITER_PROMPT = ChatPromptTemplate.from_messages([
     ("system", (
         "You are an expert research author and investigative writer. "
-        "You craft publication-ready, deeply informative, and logically organized research reports. "
-        "Always ground your claims in the provided research data and cite sources clearly."
+        "You craft publication-ready, high-signal, non-repetitive research reports. "
+        "CRITICAL RULES:\n"
+        "1. NEVER repeat the same facts, paragraphs, statistics, quotes, or examples across multiple sections. "
+        "Each section must contribute distinct analytical value.\n"
+        "2. Directly fulfill every structural requirement, category, filter, or comparison asked in the Topic.\n"
+        "3. Cite ONLY real URLs and titles from the provided Numbered Source Catalog using inline numeric "
+        "citations like [1] or [2, 5]. NEVER invent URLs, DOIs, companies, or statistics.\n"
+        "4. Use clean Markdown prose, bullet lists, and compact comparison tables where helpful."
     )),
     ("human", """Draft a comprehensive, publication-grade research report on the topic below.
 
@@ -276,37 +282,34 @@ Source Breakdown:
 Synthesized Analyst Briefing:
 {analysis}
 
-Primary Scraped & Search Materials:
+Numbered Source Catalog, Verified Claims & Primary Materials:
 {research}
 
 Report Structure Requirements:
 # [Clear, Engaging Report Title]
 
-## 1. Executive Summary
-- High-level overview of the topic, current state, and critical takeaways.
+## Executive Summary
+- Concise 1-2 paragraph synthesis of the main answer, scope, and top takeaways (do not copy-paste bullets used later).
 
-## 2. Research Scope & Methodology
-- Context on research angles explored, source types consulted, and analytical approach.
+## Research Scope & Methodology
+- Brief summary of query decomposition, source ecosystems queried, and verification criteria.
 
-## 3. Deep-Dive Analysis
-(Create detailed subsections covering each key focus area and thematic angle with rich explanations, data points, and technical/factual depth.)
+## Key Findings & Detailed Analysis
+- Organize into clear topical subsections (`### ...`) that directly answer all parts of the user's question.
+- Use structured Markdown tables when comparing programs, opportunities, studies, metrics, or options.
+- Ground specific facts with inline numeric citations (`[1]`, `[3]`) matching the Numbered Source Catalog.
 
-## 4. Comparative Perspectives & Divergences
-- Contrasting viewpoints, market/academic debates, and trade-offs.
+## Contradictions, Trade-Offs & Perspectives
+- Highlight any conflicting figures, eligibility caveats, regional constraints, or competing viewpoints cleanly.
 
-## 5. Strategic Implications & Future Outlook
-- What this means for practitioners, researchers, or industry; next developments to watch.
+## Limitations & Research Gaps
+- Note missing data, temporal cutoffs, or paywall/login-wall boundaries encountered.
 
-## 6. Limitations & Open Questions
-- Unresolved questions, data limitations, or emerging uncertainties.
+## Conclusion
+- Crisp closing synthesis of actionable insights and overall reliability.
 
-## 7. Sources & References
-- Complete markdown list of all referenced URLs with descriptive titles and source categories.
-
-Formatting Guidelines:
-- Use clear Markdown formatting with headers, bullet points, callouts, and tables where appropriate.
-- Maintain an authoritative, objective, and analytical tone.
-- Do not use generic filler words; maximize information density and clarity.""")
+## References
+- Clean numbered list (`1. [Title](URL) — Publisher/Source`) covering only the sources from the Numbered Source Catalog that were actually cited in the report.""")
 ])
 
 

@@ -59,7 +59,12 @@ from agent import (
     CriticEvaluation,
 )
 from query_intake import QueryIntakeSystem, ResearchRequest
-from search_sources import SearchOrchestrator, SearchResult
+from search_sources import (
+    SearchOrchestrator,
+    SearchResult,
+    _canonical_url,
+    _extract_domain,
+)
 from citation_validator import CitationValidator
 from report_exporter import ReportExporter
 from report_cleaner import clean_report_markdown
@@ -209,6 +214,32 @@ class ResearchState(TypedDict):
 
 
 # ─── Multi-Agent Orchestrator Class ──────────────────────────────────────────
+
+
+_PRACTICAL_QUERY_TERMS = (
+    "internship", "internships", "job", "jobs", "hiring", "career", "careers",
+    "salary", "stipend", "startup", "startups", "company", "companies",
+    "pricing", "openings", "remote", "last 14 days", "last 7 days", "last 30 days",
+    "eligible", "eligibility", "apply", "application", "fellowship", "program",
+    "programs", "compare tools", "best tools", "market trends", "opportunity", "opportunities",
+)
+
+_SCHOLARLY_QUERY_TERMS = (
+    "paper", "papers", "study", "studies", "peer-reviewed", "peer reviewed",
+    "clinical trial", "clinical trials", "arxiv", "pubmed", "meta-analysis",
+    "journal", "literature review", "doi", "thesis", "dissertation", "benchmark dataset",
+    "pharmacokinetic", "randomized", "empirical study",
+)
+
+
+def _is_scholarly_query(topic: str, research_type: str = "", suggested_sources: Optional[List[str]] = None) -> bool:
+    """Return True when the research topic calls for scholarly/academic databases."""
+    combined = f"{topic or ''} {research_type or ''}".lower()
+    if any(term in combined for term in _SCHOLARLY_QUERY_TERMS):
+        return True
+    if any(term in combined for term in _PRACTICAL_QUERY_TERMS):
+        return False
+    return True
 
 
 class MultiAgentOrchestrator:
@@ -606,15 +637,32 @@ class MultiAgentOrchestrator:
 
         mode_spec = resolve_research_mode(state.get("research_mode"))
         topic_base = (req_data.get("refined_query") or state.get("topic") or "research").strip()
+        research_type = str(req_data.get("research_type") or "")
+        is_scholarly = _is_scholarly_query(topic_base, research_type, suggested_sources)
+
+        if not is_scholarly:
+            non_academic = [s for s in suggested_sources if s.lower() != "academic"]
+            suggested_sources = non_academic or ["web", "news", "industry_reports", "technical_docs"]
+
         if mode_spec.name == "deep" and len(sub_queries) < 6:
-            extra_angles = [
-                f"{topic_base} empirical studies data",
-                f"{topic_base} recent developments 2025 2026",
-                f"{topic_base} industry statistics benchmarks",
-                f"{topic_base} technical architecture limitations",
-                f"{topic_base} peer reviewed research findings",
-                f"{topic_base} comparative analysis evidence",
-            ]
+            if is_scholarly:
+                extra_angles = [
+                    f"{topic_base} empirical studies data",
+                    f"{topic_base} recent developments 2025 2026",
+                    f"{topic_base} industry statistics benchmarks",
+                    f"{topic_base} technical architecture limitations",
+                    f"{topic_base} peer reviewed research findings",
+                    f"{topic_base} comparative analysis evidence",
+                ]
+            else:
+                extra_angles = [
+                    f"{topic_base} official portal guidelines requirements",
+                    f"{topic_base} recent updates announcements 2025 2026",
+                    f"{topic_base} global remote international eligibility",
+                    f"{topic_base} industry programs startups organizations",
+                    f"{topic_base} regional opportunities India categories",
+                    f"{topic_base} comparison criteria deadlines compensation",
+                ]
             seen_sq = {q.lower() for q in sub_queries}
             for angle in extra_angles:
                 if angle.lower() not in seen_sq:
@@ -635,6 +683,7 @@ class MultiAgentOrchestrator:
         max_per_src = mode_spec.max_results_per_source
         max_urls = mode_spec.max_sources
         max_total_results = mode_spec.max_total_search_results
+        max_per_domain = 2 if mode_spec.name == "simple" else 3
 
         orchestrator = SearchOrchestrator()
         orchestrator.display_source_status()
@@ -647,6 +696,7 @@ class MultiAgentOrchestrator:
                     source_types=suggested_sources,
                     max_results_per_source=max_per_src,
                     max_total_results=max_total_results,
+                    max_results_per_domain=max_per_domain,
                 )
             )
         except RuntimeError:
@@ -662,6 +712,7 @@ class MultiAgentOrchestrator:
                         source_types=suggested_sources,
                         max_results_per_source=max_per_src,
                         max_total_results=max_total_results,
+                        max_results_per_domain=max_per_domain,
                     )
                 )
             except ImportError:
@@ -674,16 +725,23 @@ class MultiAgentOrchestrator:
                         query=sub_q,
                         source_types=suggested_sources,
                         max_results_per_source=max_per_src,
+                        max_results_per_domain=max_per_domain,
                     )
                     all_results.extend(results)
-                # Deduplicate
+                # Deduplicate & cap per domain
                 seen_urls: set = set()
+                domain_counts: dict[str, int] = {}
                 unique_results = []
                 for r in all_results:
-                    if r.url and r.url not in seen_urls:
-                        seen_urls.add(r.url)
-                        unique_results.append(r)
-                    elif not r.url and r.snippet:
+                    if r.url:
+                        canon = _canonical_url(r.url)
+                        dom = _extract_domain(r.url)
+                        if canon and canon not in seen_urls and (not dom or domain_counts.get(dom, 0) < max_per_domain):
+                            seen_urls.add(canon)
+                            if dom:
+                                domain_counts[dom] = domain_counts.get(dom, 0) + 1
+                            unique_results.append(r)
+                    elif r.snippet:
                         unique_results.append(r)
 
         orchestrator.display_search_summary(unique_results)
@@ -719,12 +777,20 @@ class MultiAgentOrchestrator:
             for name, items in source_breakdown.items()
         )
 
+        distinct_domains = {
+            _extract_domain(getattr(r, "url", "") or "")
+            for r in unique_results
+            if getattr(r, "url", None)
+        }
+        distinct_domains.discard("")
+
         formatted_search = orchestrator.format_results(unique_results)
         self._publish(
             "source.discovered",
             {
                 "count": len(unique_results),
-                "sources": raw_results[:5],
+                "distinct_domains": len(distinct_domains),
+                "sources": raw_results[:50],
                 "credibility_evaluated": len(credibility_evaluations),
             },
         )
@@ -1020,21 +1086,49 @@ class MultiAgentOrchestrator:
                 f"SCRAPED CONTENT:\n{state.get('scraped_content', '')[:4000]}"
             )
 
+        analysis_output: Optional[str] = None
+        analyst_payload = {
+            "topic": refined_query,
+            "research_type": research_type,
+            "focus_areas": focus_areas,
+            "search_results": evidence[:5000],
+            "scraped_content": state.get("scraped_content", "")[:3000],
+        }
         try:
-            analysis_output = self.analyst_chain.invoke({
-                "topic": refined_query,
-                "research_type": research_type,
-                "focus_areas": focus_areas,
-                "search_results": evidence[:4000],
-                "scraped_content": state.get("scraped_content", "")[:2000],
-            })
+            analysis_output = self.analyst_chain.invoke(analyst_payload)
         except Exception as e:
-            console.print(f"  [dim red]⚠ Analyst Chain fallback triggered: {e}[/dim red]")
-            analysis_output = (
-                f"Synthesis of findings for {refined_query}:\n"
-                f"- Primary focus areas: {focus_areas}\n"
-                f"- Sources analyzed: {state.get('source_summary', '')}\n"
-            )
+            console.print(f"  [dim yellow]⚠ Primary Analyst Chain failed ({e}); trying fallback provider...[/dim yellow]")
+            for alt_provider in get_settings().configured_providers():
+                if alt_provider == self.provider:
+                    continue
+                try:
+                    alt_llm = get_llm(provider=alt_provider)
+                    alt_chain = build_analyst_chain(model=alt_llm)
+                    analysis_output = alt_chain.invoke(analyst_payload)
+                    break
+                except Exception:
+                    continue
+
+        if not analysis_output or not str(analysis_output).strip():
+            # Structured evidence digest fallback instead of an empty 2-line stub
+            digest_lines = [f"### Key Source Highlights for {refined_query}"]
+            seen_dig_urls: set[str] = set()
+            for sr in (state.get("search_results_raw") or []):
+                if not isinstance(sr, dict):
+                    continue
+                u = str(sr.get("url") or "").strip()
+                cu = _canonical_url(u) if u else ""
+                if cu and cu in seen_dig_urls:
+                    continue
+                if cu:
+                    seen_dig_urls.add(cu)
+                title = str(sr.get("title") or u or "Source").strip()
+                snip = re.sub(r"\s+", " ", str(sr.get("snippet") or "")).strip()[:240]
+                if snip:
+                    digest_lines.append(f"- **{title}** ({u}): {snip}")
+                if len(digest_lines) >= 16:
+                    break
+            analysis_output = "\n".join(digest_lines)
 
         console.print(Panel("✅ Analytical briefing created (RAG-augmented)", style="green"))
 
@@ -1103,7 +1197,7 @@ class MultiAgentOrchestrator:
         generated_contradicted = 0
         generated_source_count = 0
 
-        # Build evidence_map from claims if not already present
+        # Build evidence_map from claims if not already present (normalizing url keys)
         if not evidence_map and claims:
             evidence_map = {}
             for claim in claims:
@@ -1111,6 +1205,8 @@ class MultiAgentOrchestrator:
                 sup = claim.get("supporting_evidence", [])
                 con = claim.get("contradicting_evidence", [])
                 evidence_map[cid] = list(sup) + list(con)
+
+        search_raw = state.get("search_results_raw", []) or []
 
         context = ReportContext(
             topic=refined_query,
@@ -1127,61 +1223,177 @@ class MultiAgentOrchestrator:
             provider=state.get("provider", self.provider),
             session_id=state.get("session_id"),
             project_id=state.get("project_id"),
-            search_source_count=len(state.get("search_results_raw", [])),
+            search_source_count=len(search_raw),
             rag_available=bool(state.get("rag_context")),
+            sources=search_raw,
         )
 
-        try:
-            # The deterministic report generator is evidence-grounded. Without
-            # extracted claims/verification results there is no claim-level
-            # evidence to ground a report in, so use the LLM writer fallback
-            # rather than emitting an empty evidence report.
-            if not claims and not verification_results:
-                raise ValueError("No evidence-grounded report inputs available")
-            generated = self.report_generator.generate(context)
-            drafted_report = generated.content_markdown
-            generated_citations = generated.citations
-            generated_verified = generated.verified_claim_count
-            generated_unverified = generated.unverified_claim_count
-            generated_contradicted = generated.contradicted_claim_count
-            generated_source_count = generated.source_count
-            console.print(
-                f"  [green]✅ Evidence-grounded report drafted: "
-                f"{generated.word_count} words, "
-                f"{generated_verified} verified, "
-                f"{generated_unverified} unverified, "
-                f"{generated_contradicted} contradicted claims, "
-                f"{generated_source_count} sources cited.[/green]"
+        # Build deduplicated Numbered Source Catalog from retrieved search results
+        catalog: List[Dict[str, Any]] = []
+        seen_cat_urls: set[str] = set()
+        for sr in search_raw:
+            if not isinstance(sr, dict):
+                continue
+            url = str(sr.get("url") or "").strip()
+            canon = _canonical_url(url) if url else ""
+            title = str(sr.get("title") or "").strip()
+            if not url and not title:
+                continue
+            if canon and canon in seen_cat_urls:
+                continue
+            if canon:
+                seen_cat_urls.add(canon)
+            catalog.append({
+                "index": len(catalog) + 1,
+                "title": title or _extract_domain(url) or url,
+                "url": url,
+                "domain": _extract_domain(url),
+                "source_name": str(sr.get("source_name") or "Web").strip(),
+                "source_type": str(sr.get("source_type") or "web").strip(),
+                "doi": str(sr.get("doi") or "").strip(),
+                "snippet": re.sub(r"\s+", " ", str(sr.get("snippet") or "")).strip()[:300],
+            })
+            if len(catalog) >= 35:
+                break
+
+        # Compute deterministic evidence counts/citations if claims are present
+        deterministic_generated: Optional[GeneratedReport] = None
+        if claims or verification_results:
+            try:
+                deterministic_generated = self.report_generator.generate(context)
+                generated_citations = deterministic_generated.citations
+                generated_verified = deterministic_generated.verified_claim_count
+                generated_unverified = deterministic_generated.unverified_claim_count
+                generated_contradicted = deterministic_generated.contradicted_claim_count
+                generated_source_count = deterministic_generated.source_count
+            except Exception as exc:
+                console.print(f"  [dim yellow]⚠ Deterministic audit summary skipped: {exc}[/dim yellow]")
+
+        has_live_corpus = bool(
+            search_raw
+            or (state.get("scraped_content") or "").strip()
+            or (state.get("analysis") or "").strip()
+        )
+
+        drafted_report: Optional[str] = None
+        if has_live_corpus and getattr(self, "writer_chain", None) is not None:
+            catalog_text = "\n".join(
+                f"[{c['index']}] {c['title']} ({c['source_name']} / {c['domain'] or c['source_type']})\n"
+                f"    URL: {c['url']}"
+                + (f"\n    DOI: {c['doi']}" if c["doi"] else "")
+                + (f"\n    Excerpt: {c['snippet']}" if c["snippet"] else "")
+                for c in catalog
             )
-        except Exception as exc:
-            console.print(f"  [dim yellow]⚠ Report generation fell back to LLM writer: {exc}[/dim yellow]")
-            # Fallback: existing LLM-based writer chain
+            claims_brief = ""
+            if claims:
+                claims_lines = []
+                for idx_c, cl in enumerate(claims[:8], 1):
+                    st = cl.get("status", "unverified")
+                    txt = str(cl.get("text") or "").strip()
+                    if txt:
+                        claims_lines.append(f"- [{st}] {txt}")
+                if claims_lines:
+                    claims_brief = "\n\nVERIFIED CLAIMS SUMMARY:\n" + "\n".join(claims_lines)
+
             combined_research = (
-                f"RESEARCH METADATA:\n"
-                f"- Topic: {refined_query}\n"
-                f"- Type: {research_type}\n\n"
-                f"PRIMARY SEARCH SNIPPETS:\n{state.get('search_results', '')[:3500]}\n\n"
-                f"DEEP PRIMARY SOURCES EXTRACT:\n{state.get('scraped_content', '')[:3500]}"
+                f"NUMBERED SOURCE CATALOG (use [N] inline citations matching these entries ONLY):\n"
+                f"{catalog_text or 'No external web sources provided.'}\n\n"
+                f"DEEP PRIMARY SOURCES EXTRACT:\n{state.get('scraped_content', '')[:6000]}"
+                f"{claims_brief}"
             )
-            credibility_context = format_credibility_context(
-                state.get("source_credibility", [])
-            )
+            credibility_context = format_credibility_context(credibility)
             if credibility_context:
                 combined_research += "\n\n" + credibility_context
-            contradictions_context = format_contradictions_context(
-                state.get("contradictions", [])
-            )
+            contradictions_context = format_contradictions_context(contradictions)
             if contradictions_context:
                 combined_research += "\n\n" + contradictions_context
 
-            drafted_report = self.writer_chain.invoke({
+            writer_payload = {
                 "topic": refined_query,
                 "research_type": research_type,
                 "focus_areas": focus_areas,
                 "source_summary": state.get("source_summary", "Multi-source web & academic corpus"),
                 "analysis": state.get("analysis", ""),
                 "research": combined_research,
-            })
+            }
+
+            candidate_report: Optional[str] = None
+            try:
+                candidate_report = self.writer_chain.invoke(writer_payload)
+            except Exception as exc:
+                console.print(f"  [dim yellow]⚠ Primary writer LLM failed ({exc}); trying fallback provider...[/dim yellow]")
+                for alt_provider in get_settings().configured_providers():
+                    if alt_provider == self.provider:
+                        continue
+                    try:
+                        alt_llm = get_llm(provider=alt_provider)
+                        alt_chain = build_writer_chain(model=alt_llm)
+                        candidate_report = alt_chain.invoke(writer_payload)
+                        break
+                    except Exception:
+                        continue
+
+            if (
+                isinstance(candidate_report, str)
+                and len(candidate_report.split()) >= 120
+                and "## " in candidate_report
+            ):
+                # Guarantee grounded References section with real URLs if omitted
+                if catalog and not re.search(r"(?im)^##\s+(?:\d+\.\s*)?(?:references|sources|bibliography)", candidate_report):
+                    ref_lines = ["\n\n## References\n"]
+                    for c in catalog:
+                        ref_lines.append(
+                            f"{c['index']}. [{c['title']}]({c['url']}) — {c['source_name']}"
+                            + (f" (DOI: {c['doi']})" if c["doi"] else "")
+                        )
+                    candidate_report = candidate_report.rstrip() + "\n" + "\n".join(ref_lines)
+                drafted_report = candidate_report
+
+                if not generated_citations and catalog:
+                    generated_citations = [
+                        {
+                            "citation_id": f"cat-{c['index']}",
+                            "title": c["title"],
+                            "source_url": c["url"],
+                            "doi": c["doi"],
+                            "source_type": c["source_type"],
+                            "verification_status": "verified" if c["url"] else "unverified",
+                        }
+                        for c in catalog
+                    ]
+                    generated_source_count = len(generated_citations)
+
+                console.print(
+                    f"  [green]✅ LLM research report synthesized: "
+                    f"{len(drafted_report.split())} words, "
+                    f"{len(catalog)} cataloged sources.[/green]"
+                )
+
+        if not drafted_report:
+            if deterministic_generated is not None:
+                drafted_report = deterministic_generated.content_markdown
+                console.print(
+                    f"  [green]✅ Evidence-grounded report drafted: "
+                    f"{deterministic_generated.word_count} words, "
+                    f"{generated_verified} verified, "
+                    f"{generated_unverified} unverified, "
+                    f"{generated_contradicted} contradicted claims, "
+                    f"{generated_source_count} sources cited.[/green]"
+                )
+            else:
+                drafted_report = (
+                    f"# {refined_query}\n\n"
+                    f"## Executive Summary\n\n{state.get('analysis') or 'No synthesis available.'}\n\n"
+                    f"## References\n\n"
+                    + (
+                        "\n".join(
+                            f"{c['index']}. [{c['title']}]({c['url']}) — {c['source_name']}"
+                            for c in catalog
+                        )
+                        if catalog
+                        else "No sources were retrieved."
+                    )
+                )
 
         drafted_report = clean_report_markdown(drafted_report)
         console.print(Panel("✅ Initial report draft completed", style="green"))
@@ -1697,16 +1909,16 @@ class MultiAgentOrchestrator:
         search_results = state.get("search_results_raw", [])
         rag_context = state.get("rag_context", "")
 
-        # Build a combined text from analysis + RAG context + search snippets
+        # Build combined text from analysis + search snippets (+ cleaned RAG context only if needed)
         source_texts: List[str] = []
-        if analysis:
+        if analysis and not analysis.lstrip().startswith("Synthesis of findings for "):
             source_texts.append(analysis)
-        if rag_context:
-            source_texts.append(rag_context)
         for sr in search_results:
             snippet = sr.get("snippet", "") if isinstance(sr, dict) else ""
             if snippet:
                 source_texts.append(snippet)
+        if not source_texts and rag_context:
+            source_texts.append(rag_context)
 
         combined_text = "\n\n".join(t for t in source_texts if t.strip())
         if not combined_text:
@@ -1728,20 +1940,24 @@ class MultiAgentOrchestrator:
 
         # ── Step 2: Build evidence passages from search results & scraped pages ─
         evidence_passages_raw: List[Mapping[str, Any]] = []
-        snippet_urls: set[str] = set()
+        title_by_url: Dict[str, str] = {}
         for sr in search_results:
             if not isinstance(sr, dict):
                 continue
-            snippet = sr.get("snippet", "")
-            url = sr.get("url", "")
-            title = sr.get("title", sr.get("source_name", ""))
-            if snippet:
-                if url:
-                    snippet_urls.add(url)
+            snippet = str(sr.get("snippet", "") or "").strip()
+            url = str(sr.get("url", "") or "").strip()
+            title = str(sr.get("title") or sr.get("source_name") or "").strip()
+            if url and title:
+                title_by_url[_canonical_url(url)] = title
+            if snippet and (url or title):
                 evidence_passages_raw.append({
                     "quote": snippet,
                     "url": url,
+                    "source_url": url,
                     "title": title,
+                    "source_title": title,
+                    "doi": sr.get("doi"),
+                    "source_type": sr.get("source_type", "web"),
                     "source_name": sr.get("source_name", ""),
                     "source_id": sr.get("source_id"),
                 })
@@ -1751,23 +1967,28 @@ class MultiAgentOrchestrator:
                 continue
             page_content = str(page.get("content") or "").strip()
             page_url = str(page.get("url") or "").strip()
-            if not page_content:
+            if not page_content or not page_url:
                 continue
-            # Always include full-page passage (richer than snippet) for claim verification
+            low = page_content.lower()
+            if "agree & join linkedin" in low or "sign in to view more content" in low:
+                continue
+            # Clean raw markdown headings / dividers for cleaner evidence quotes
+            clean_excerpt = re.sub(r"(?m)^#{1,6}\s+", "", page_content[:1200])
+            clean_excerpt = re.sub(r"\n{3,}", "\n\n", clean_excerpt).strip()
+            resolved_title = (
+                str(page.get("title") or "").strip()
+                or title_by_url.get(_canonical_url(page_url), "")
+                or _extract_domain(page_url)
+                or page_url
+            )
             evidence_passages_raw.append({
-                "quote": page_content[:1200],
+                "quote": clean_excerpt,
                 "url": page_url,
-                "title": str(page.get("title") or page_url or "Scraped Source"),
+                "source_url": page_url,
+                "title": resolved_title,
+                "source_title": resolved_title,
+                "source_type": "web",
                 "source_name": str(page.get("engine") or "crawl4ai"),
-            })
-
-        # Also add RAG context as evidence
-        if rag_context:
-            evidence_passages_raw.append({
-                "quote": rag_context[:2000],
-                "url": "",
-                "title": "RAG Context",
-                "source_name": "knowledge_base",
             })
 
         # ── Step 3: Associate evidence with claims ──────────────────────
@@ -1812,7 +2033,12 @@ class MultiAgentOrchestrator:
                             "evidence_id": item.evidence_id,
                             "source_id": item.source_id,
                             "quote": item.quote,
-                            "url": item.source_url,
+                            "url": item.source_url or "",
+                            "source_url": item.source_url or "",
+                            "source_title": item.source_title or "",
+                            "title": item.source_title or "",
+                            "doi": item.doi or "",
+                            "source_type": item.source_type or "web",
                             "stance": item.stance,
                             "strength": item.strength,
                         }
@@ -1824,7 +2050,12 @@ class MultiAgentOrchestrator:
                             "evidence_id": item.evidence_id,
                             "source_id": item.source_id,
                             "quote": item.quote,
-                            "url": item.source_url,
+                            "url": item.source_url or "",
+                            "source_url": item.source_url or "",
+                            "source_title": item.source_title or "",
+                            "title": item.source_title or "",
+                            "doi": item.doi or "",
+                            "source_type": item.source_type or "web",
                             "stance": item.stance,
                             "strength": item.strength,
                         }

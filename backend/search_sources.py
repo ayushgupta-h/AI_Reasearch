@@ -442,23 +442,113 @@ class HuggingFaceSearch(BaseSearchSource):
             return []
 
 
+_TRACKING_QUERY_PARAMS = {
+    "ref", "ref_src", "fbclid", "gclid", "mc_cid", "mc_eid",
+    "trk", "si", "source", "share", "igshid", "s", "ved", "usg",
+    "yclid", "msclkid", "hsctatracking", "_hsenc", "_hsmi",
+}
+
+_ACADEMIC_REPOSITORY_DOMAINS = {
+    "doi.org", "dx.doi.org", "arxiv.org", "pubmed.ncbi.nlm.nih.gov",
+    "semanticscholar.org", "openalex.org", "huggingface.co",
+}
+
+_LOW_VALUE_SNIPPET_MARKERS = (
+    "agree & join linkedin",
+    "sign in to view more content",
+    "join now to see what you are missing",
+    "you need to enable javascript to run this app",
+    "attention required! | cloudflare",
+    "just a moment...",
+    "403 forbidden",
+    "access denied",
+    "please enable cookies",
+    "verify you are human",
+)
+
+
+def _extract_domain(url: str) -> str:
+    """Return normalized lowercase host without leading www. or m."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        host = urlparse(raw).netloc.lower().split(":")[0]
+        if host.startswith("www."):
+            host = host[4:]
+        elif host.startswith("m."):
+            host = host[2:]
+        return host
+    except Exception:
+        return ""
+
+
+def _is_low_value_snippet(title: str, snippet: str, url: str = "") -> bool:
+    """Return True for login walls, Cloudflare blocks, and empty boilerplate."""
+    combined = f"{title or ''} {snippet or ''}".lower()
+    if any(marker in combined for marker in _LOW_VALUE_SNIPPET_MARKERS):
+        return True
+    # Filter Quora/LinkedIn redirect noise when no real content exists
+    domain = _extract_domain(url)
+    if domain in {"quora.com"} and len((snippet or "").strip()) < 60:
+        return True
+    return False
+
+
+def _query_significant_terms(queries: list[str]) -> set[str]:
+    """Extract significant lowercase terms (>=3 chars) across search queries."""
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "into", "are",
+        "was", "were", "has", "have", "about", "over", "under", "between",
+        "give", "list", "show", "tell", "find", "all", "last", "days",
+        "recent", "latest", "best", "top", "how", "what", "when", "where",
+        "which", "who", "why", "can", "will", "could", "should", "using",
+        "based", "across", "within", "evidence", "analysis", "research",
+        "studies", "study", "data", "report", "pdf", "analyze",
+    }
+    terms: set[str] = set()
+    for q in queries:
+        for tok in re.findall(r"[a-z0-9]{3,}", (q or "").lower()):
+            if tok not in stop:
+                terms.add(tok)
+    return terms
+
+
+def _is_relevant_academic_hit(query_terms: set[str], title: str, snippet: str) -> bool:
+    """Ensure loose academic metadata matches overlap with actual query concepts."""
+    if not query_terms:
+        return True
+    text_terms = set(re.findall(r"[a-z0-9]{3,}", f"{title or ''} {snippet or ''}".lower()))
+    overlap = len(query_terms & text_terms)
+    required = 1 if len(query_terms) <= 2 else 2
+    return overlap >= required
+
+
 def _canonical_url(url: str) -> str:
-    """Normalize a URL by removing fragments, trailing slashes, and utm_* params."""
+    """Normalize a URL by unifying http/https, stripping www., tracking params, fragments, and trailing slashes."""
     raw = (url or "").strip()
     if not raw:
         return ""
     try:
         parsed = urlparse(raw)
-        clean_qs = [
+        scheme = parsed.scheme.lower()
+        if scheme in ("http", "https"):
+            scheme = "https"
+        netloc = parsed.netloc.lower()
+        if netloc.startswith("www."):
+            netloc = netloc[4:]
+        elif netloc.startswith("m."):
+            netloc = netloc[2:]
+        clean_qs = sorted(
             (k, v)
             for k, v in parse_qsl(parsed.query, keep_blank_values=True)
-            if not k.lower().startswith("utm_")
-        ]
+            if not k.lower().startswith("utm_") and k.lower() not in _TRACKING_QUERY_PARAMS
+        )
         clean_path = parsed.path.rstrip("/") or "/"
         return urlunparse(
             (
-                parsed.scheme.lower(),
-                parsed.netloc.lower(),
+                scheme,
+                netloc,
                 clean_path,
                 parsed.params,
                 urlencode(clean_qs),
@@ -936,13 +1026,17 @@ class SearchOrchestrator:
         query: str,
         source_types: list[str] | None = None,
         max_results_per_source: int = 3,
+        max_results_per_domain: int = 3,
     ) -> list[SearchResult]:
         """
-        Search across selected sources and return de-duplicated results.
+        Search across selected sources and return domain-diverse, de-duplicated results.
         """
         sources = self.select_sources(source_types)
         all_results: list[SearchResult] = []
         seen_urls: set[str] = set()
+        seen_title_keys: set[tuple[str, str]] = set()
+        domain_counts: dict[str, int] = {}
+        query_terms = _query_significant_terms([query])
 
         for name, src in sources.items():
             console.print(f"    [dim]🔎 Searching {src.name}...[/dim]")
@@ -954,10 +1048,35 @@ class SearchOrchestrator:
 
             added = 0
             for r in hits:
-                if r.url and r.url not in seen_urls:
-                    seen_urls.add(r.url)
-                    all_results.append(r)
-                    added += 1
+                if _is_low_value_snippet(r.title, r.snippet, r.url):
+                    continue
+                if r.source_name in ("Crossref", "OpenAlex") and not _is_relevant_academic_hit(
+                    query_terms, r.title, r.snippet
+                ):
+                    continue
+                canon = _canonical_url(r.url) if r.url else ""
+                if canon and canon in seen_urls:
+                    continue
+                domain = _extract_domain(r.url)
+                title_sig = re.sub(r"\W+", "", (r.title or "").lower())[:60]
+                if len(title_sig) > 15 and (domain, title_sig) in seen_title_keys:
+                    continue
+                if domain and max_results_per_domain > 0:
+                    cap = (
+                        max(max_results_per_domain * 3, 10)
+                        if domain in _ACADEMIC_REPOSITORY_DOMAINS
+                        else max_results_per_domain
+                    )
+                    if domain_counts.get(domain, 0) >= cap:
+                        continue
+                if canon:
+                    seen_urls.add(canon)
+                if len(title_sig) > 15:
+                    seen_title_keys.add((domain, title_sig))
+                if domain:
+                    domain_counts[domain] = domain_counts.get(domain, 0) + 1
+                all_results.append(r)
+                added += 1
 
             console.print(
                 f"    [dim green]   ✓ {added} unique result(s) from {src.name}[/dim green]"
@@ -993,19 +1112,15 @@ class SearchOrchestrator:
         max_results_per_source: int = 20,
         max_workers: int = 16,
         max_total_results: int = 250,
+        max_results_per_domain: int = 3,
     ) -> list[SearchResult]:
         """
         Execute all (source × sub-query) pairs concurrently using asyncio.gather().
 
-        Args:
-            queries: List of sub-queries to search simultaneously.
-            source_types: Restrict search to these source types (e.g. ["academic", "web"]).
-            max_results_per_source: Max results each source returns per query.
-            max_workers: Thread-pool workers for blocking I/O calls.
-            max_total_results: Cap on total deduplicated SearchResult items returned.
-
-        Returns:
-            De-duplicated list of SearchResult objects, ordered by source then query.
+        Deduplicates strictly by canonical URL and (domain, title), filters
+        login-wall boilerplate and off-topic academic hits, interleaves batches
+        round-robin, and caps per-domain representation so deep runs span many
+        distinct websites instead of inflating a few domains.
         """
         # Ensure queries is a valid non-empty list of strings
         clean_queries = [q for q in (queries or []) if q and isinstance(q, str) and q.strip()]
@@ -1030,25 +1145,81 @@ class SearchOrchestrator:
             ]
             results_nested: list[list[SearchResult]] = await asyncio.gather(*tasks)
 
-        # Flatten and deduplicate by canonical URL
+        # Interleave batches round-robin so no single source/sub-query dominates
+        interleaved: list[SearchResult] = []
+        max_batch_len = max((len(b) for b in results_nested), default=0)
+        for idx in range(max_batch_len):
+            for batch in results_nested:
+                if idx < len(batch):
+                    interleaved.append(batch[idx])
+
+        has_web_hits = any(
+            r.source_type != "academic" and r.url
+            for r in interleaved
+            if not _is_low_value_snippet(r.title, r.snippet, r.url)
+        )
+        query_terms = _query_significant_terms(clean_queries)
+
         seen_urls: set[str] = set()
+        seen_title_keys: set[tuple[str, str]] = set()
+        domain_counts: dict[str, int] = {}
+        engine_counts: dict[str, int] = {}
         all_results: list[SearchResult] = []
-        for batch in results_nested:
-            for r in batch:
-                if r.url:
-                    canon = _canonical_url(r.url)
-                    if canon and canon not in seen_urls:
-                        seen_urls.add(canon)
-                        all_results.append(r)
-                elif not r.url and r.snippet:
-                    all_results.append(r)
-                if max_total_results > 0 and len(all_results) >= max_total_results:
-                    break
+
+        # Prevent a single academic metadata engine from flooding mixed runs
+        academic_engine_cap = (
+            max(10, int(max_total_results * 0.25))
+            if has_web_hits and max_total_results > 0
+            else max_total_results
+        )
+
+        for r in interleaved:
+            if _is_low_value_snippet(r.title, r.snippet, r.url):
+                continue
+            if r.source_name in ("Crossref", "OpenAlex") and not _is_relevant_academic_hit(
+                query_terms, r.title, r.snippet
+            ):
+                continue
+            if (
+                has_web_hits
+                and r.source_name in ("Crossref", "OpenAlex", "PubMed")
+                and academic_engine_cap > 0
+                and engine_counts.get(r.source_name, 0) >= academic_engine_cap
+            ):
+                continue
+
+            if r.url:
+                canon = _canonical_url(r.url)
+                if not canon or canon in seen_urls:
+                    continue
+                domain = _extract_domain(r.url)
+                title_sig = re.sub(r"\W+", "", (r.title or "").lower())[:60]
+                if len(title_sig) > 15 and (domain, title_sig) in seen_title_keys:
+                    continue
+                if domain and max_results_per_domain > 0:
+                    cap = (
+                        max(max_results_per_domain * 3, 10)
+                        if domain in _ACADEMIC_REPOSITORY_DOMAINS
+                        else max_results_per_domain
+                    )
+                    if domain_counts.get(domain, 0) >= cap:
+                        continue
+                seen_urls.add(canon)
+                if len(title_sig) > 15:
+                    seen_title_keys.add((domain, title_sig))
+                if domain:
+                    domain_counts[domain] = domain_counts.get(domain, 0) + 1
+                engine_counts[r.source_name] = engine_counts.get(r.source_name, 0) + 1
+                all_results.append(r)
+            elif r.snippet:
+                all_results.append(r)
+
             if max_total_results > 0 and len(all_results) >= max_total_results:
                 break
 
         console.print(
-            f"  [green]✓ Async search complete: {len(all_results)} unique results collected[/green]"
+            f"  [green]✓ Async search complete: {len(all_results)} unique results "
+            f"across {len(domain_counts)} distinct domains[/green]"
         )
         return all_results
 

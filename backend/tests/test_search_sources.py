@@ -421,6 +421,51 @@ class TestAsyncSearchAll(unittest.IsolatedAsyncioTestCase):
         results = await orc.async_search_all(queries=[], source_types=["web"])
         self.assertIsInstance(results, list)
 
+    async def test_async_search_all_enforces_domain_diversity_and_filters_login_walls(self):
+        """A single domain must not flood results and login-wall boilerplate is dropped."""
+        batch = [
+            _make_result(title=f"Page {i} Deep Research", url=f"https://same-site.com/p/{i}")
+            for i in range(1, 8)
+        ] + [
+            _make_result(
+                title="Same Page With Tracking",
+                url="https://www.same-site.com/p/1?utm_source=x&ref=abc",
+            ),
+            _make_result(
+                title="LinkedIn Login Gate",
+                url="https://linkedin.com/jobs/view/123",
+                snippet="Agree & Join LinkedIn Sign in to view more content",
+            ),
+            _make_result(
+                title="Diverse Engineering Blog Post",
+                url="https://another-domain.org/internships",
+                snippet="Detailed guide to 2026 AI internship timelines.",
+            ),
+        ]
+
+        mock_src = MagicMock()
+        mock_src.is_available.return_value = True
+        mock_src.name = "MockWeb"
+        mock_src.source_type = "web"
+        mock_src.search.return_value = batch
+
+        orc = SearchOrchestrator.__new__(SearchOrchestrator)
+        orc.sources = {"mockweb": mock_src}
+
+        with patch.dict(search_sources.SOURCE_COVERAGE, {"mockweb": ["web"]}):
+            results = await orc.async_search_all(
+                queries=["AI internships"],
+                source_types=["web"],
+                max_results_per_source=15,
+                max_results_per_domain=3,
+            )
+
+        urls = [r.url for r in results]
+        same_site_count = sum(1 for u in urls if "same-site.com" in u)
+        self.assertEqual(same_site_count, 3)
+        self.assertTrue(any("another-domain.org" in u for u in urls))
+        self.assertFalse(any("linkedin.com/jobs/view/123" in u for u in urls))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

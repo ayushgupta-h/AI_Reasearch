@@ -82,3 +82,31 @@ class TestExportAll:
         )
         assert paths["md"] is not None
         assert "diagnostic accuracy" in Path(paths["md"]).read_text(encoding="utf-8")
+
+
+class TestTableAndUnicodePdfSafety:
+    def test_parse_markdown_table_respects_escaped_pipes(self) -> None:
+        from report_exporter import _parse_markdown_table
+
+        lines = [
+            "| Source | Score | Caveats |",
+            "|---|---:|---|",
+            "| Remote AI Internships \\| Aman Kharwal | 0.65 | None |",
+        ]
+        headers, rows = _parse_markdown_table(lines)
+        assert len(headers) == 3
+        assert len(rows) == 1
+        assert len(rows[0]) == 3
+        assert rows[0][0] == "Remote AI Internships | Aman Kharwal"
+
+    def test_pdf_export_handles_currency_arrows_and_emojis(self, tmp_path: Path) -> None:
+        from report_exporter import _pdf_safe_text
+
+        sample = "Stipend ₹1,00,000/month 🚀 → Apply ✅"
+        safe = _pdf_safe_text(sample)
+        assert "INR 1,00,000/month" in safe
+        assert "->" in safe
+        assert "[v]" in safe
+        assert "🚀" not in safe
+        target = ReportExporter().export_single(f"# Stipend Summary\n\n{sample}\n", "pdf", tmp_path / "glyphs.pdf")
+        assert target.read_bytes()[:4] == b"%PDF"

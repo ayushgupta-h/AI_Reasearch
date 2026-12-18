@@ -33,6 +33,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+from urllib.parse import urlparse
 
 from app.config import Settings, get_settings
 from app.observability import get_logger
@@ -66,6 +67,7 @@ class ReportContext:
     project_id: Optional[str] = None
     search_source_count: int = 0
     rag_available: bool = False
+    sources: List[Dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -350,7 +352,8 @@ class ReportGenerationService:
         )
 
         finding_number = 0
-        for claim in claims:
+        seen_quote_sigs: set[str] = set()
+        for claim in ordered:
             cid = claim.get("claim_id", "")
             text = claim.get("text", claim.get("claim_text", ""))
             if not text:
@@ -360,17 +363,68 @@ class ReportGenerationService:
             confidence = vr.get("confidence", claim.get("confidence", 0.5))
 
             evidence_list = evidence_by_claim.get(cid, [])
-            supports = [
-                e for e in evidence_list
-                if e.get("stance") in (EvidenceStance.SUPPORTS.value, "supports")
-            ]
-            contradicts = [
-                e for e in evidence_list
-                if e.get("stance") in (EvidenceStance.CONTRADICTS.value, "contradicts")
-            ]
+            supports = sorted(
+                (
+                    e for e in evidence_list
+                    if e.get("stance") in (EvidenceStance.SUPPORTS.value, "supports")
+                ),
+                key=lambda item: float(item.get("strength") or 0.0),
+                reverse=True,
+            )
+            contradicts = sorted(
+                (
+                    e for e in evidence_list
+                    if e.get("stance") in (EvidenceStance.CONTRADICTS.value, "contradicts")
+                ),
+                key=lambda item: float(item.get("strength") or 0.0),
+                reverse=True,
+            )
 
             finding_number += 1
             status_label = status.replace("_", " ").title()
+
+            def _emit_evidence_lines(items: List[Dict[str, Any]], limit: int) -> None:
+                sourced_items = [
+                    ev for ev in items
+                    if (ev.get("source_url") or ev.get("url") or ev.get("doi") or ev.get("source_title") or ev.get("title"))
+                ]
+                pool = sourced_items if sourced_items else items
+                fresh: List[Dict[str, Any]] = []
+                repeated: List[Dict[str, Any]] = []
+                for ev in pool:
+                    sig = self._quote_sig(ev.get("quote", ""))
+                    if sig and sig not in seen_quote_sigs:
+                        fresh.append(ev)
+                    else:
+                        repeated.append(ev)
+                chosen = fresh[:limit]
+                for ev in chosen:
+                    sig = self._quote_sig(ev.get("quote", ""))
+                    if sig:
+                        seen_quote_sigs.add(sig)
+                    lines.append(f"- {self._cite_evidence(ev)}\n")
+                if not chosen and repeated:
+                    seen_refs: set[str] = set()
+                    pointers: List[str] = []
+                    for ev in repeated:
+                        u = (ev.get("source_url") or ev.get("url") or "").strip()
+                        t = (
+                            ev.get("source_title")
+                            or ev.get("title")
+                            or self._title_from_url(u)
+                            or "retrieved source"
+                        )
+                        ref_key = u or t
+                        if ref_key in seen_refs:
+                            continue
+                        seen_refs.add(ref_key)
+                        pointers.append(f"{t} (<{u}>)" if u else t)
+                        if len(pointers) >= 3:
+                            break
+                    if pointers:
+                        lines.append(
+                            f"- Corroborated by sources already quoted above: {'; '.join(pointers)}.\n"
+                        )
 
             # Never present a contradicted claim as an established fact
             if status == ClaimStatus.CONTRADICTED.value:
@@ -385,10 +439,7 @@ class ReportGenerationService:
                 )
                 if contradicts:
                     lines.append("**Contradicting evidence:**\n")
-                    for e in contradicts[:3]:
-                        lines.append(
-                            f"- {self._cite_evidence(e)}\n"
-                        )
+                    _emit_evidence_lines(contradicts, 3)
                 continue
 
             if status == ClaimStatus.INSUFFICIENT_CONTEXT.value:
@@ -416,14 +467,12 @@ class ReportGenerationService:
 
             if supports:
                 lines.append("**Supporting evidence:**\n")
-                for e in supports[:3]:
-                    lines.append(f"- {self._cite_evidence(e)}\n")
+                _emit_evidence_lines(supports, 3)
 
             if contradicts and status != ClaimStatus.CONTRADICTED.value:
                 lines.append("**Note:** Some retrieved evidence contradicts "
                              "aspects of this claim:\n")
-                for e in contradicts[:2]:
-                    lines.append(f"- {self._cite_evidence(e)}\n")
+                _emit_evidence_lines(contradicts, 2)
 
             if not supports and not contradicts:
                 lines.append(
@@ -454,9 +503,26 @@ class ReportGenerationService:
             "| Source | Score | Confidence | Label | Key caveats |\n"
             "|---|---:|---:|---|---|\n"
         )
-        for eval_item in evaluations[:15]:
-            title = eval_item.get("title") or eval_item.get("source_url") or "Untitled source"
-            url = eval_item.get("source_url", "")
+        seen_eval_keys: set[str] = set()
+        deduped_evals: List[Dict[str, Any]] = []
+        for eval_item in evaluations:
+            url = (eval_item.get("source_url") or eval_item.get("url") or "").strip()
+            title = (eval_item.get("title") or "").strip()
+            ev_key = self._norm_url(url) or title.lower()
+            if ev_key and ev_key in seen_eval_keys:
+                continue
+            if ev_key:
+                seen_eval_keys.add(ev_key)
+            deduped_evals.append(eval_item)
+
+        for eval_item in deduped_evals[:15]:
+            url = (eval_item.get("source_url") or eval_item.get("url") or "").strip()
+            title = (
+                eval_item.get("title")
+                or self._title_from_url(url)
+                or url
+                or "Retrieved source"
+            )
             score = eval_item.get("score")
             score_text = "—" if score is None else f"{float(score):.2f}"
             confidence = eval_item.get("confidence", 0)
@@ -689,48 +755,120 @@ class ReportGenerationService:
         verification_results: List[Dict[str, Any]],
         evidence_by_claim: Dict[str, List[Dict[str, Any]]],
     ) -> List[Dict[str, Any]]:
-        """Collect unique citations from all evidence, preserving URLs/DOIs."""
+        """Collect unique citations from all evidence, preserving URLs/DOIs without ghost entries."""
         seen: Dict[str, Dict[str, Any]] = {}
         for claim in claims:
             cid = claim.get("claim_id", "")
             for evidence in evidence_by_claim.get(cid, []):
-                url = evidence.get("source_url", "")
-                doi = evidence.get("doi", "")
-                key = doi or url or evidence.get("evidence_id", "")
-                if key in seen:
+                url = (evidence.get("source_url") or evidence.get("url") or "").strip()
+                doi = (evidence.get("doi") or "").strip()
+                raw_title = (
+                    evidence.get("source_title")
+                    or evidence.get("title")
+                    or evidence.get("source_name")
+                    or ""
+                ).strip()
+                # Never create URL-less/DOI-less ghost "Untitled source" entries
+                if not url and not doi and not raw_title:
                     continue
-                seen[key] = {
-                    "citation_id": evidence.get("evidence_id", key),
-                    "source_id": evidence.get("source_id"),
-                    "title": evidence.get("source_title", ""),
-                    "source_url": url,
-                    "doi": doi,
-                    "source_type": evidence.get("source_type", "web"),
-                    "verification_status": evidence.get(
-                        "verification_status", "unverified"
-                    ),
-                    "claim_ids": [cid],
-                }
-        # Associate claims with citations
-        for claim in claims:
-            cid = claim.get("claim_id", "")
-            for evidence in evidence_by_claim.get(cid, []):
-                key = evidence.get("doi") or evidence.get("source_url") or evidence.get("evidence_id", "")
-                if key in seen and cid not in seen[key]["claim_ids"]:
-                    seen[key]["claim_ids"].append(cid)
+                if raw_title.lower() == "rag context" and not url and not doi:
+                    continue
+
+                norm = self._norm_url(url) if url else ""
+                key = doi.lower() if doi else (norm or f"title:{raw_title.lower()[:120]}")
+                title = raw_title or self._title_from_url(url) or url or doi
+
+                if key not in seen:
+                    seen[key] = {
+                        "citation_id": evidence.get("evidence_id", key),
+                        "source_id": evidence.get("source_id"),
+                        "title": title,
+                        "source_url": url,
+                        "doi": doi,
+                        "source_type": evidence.get("source_type", "web"),
+                        "verification_status": (
+                            evidence.get("verification_status")
+                            or ("verified" if url or doi else "unverified")
+                        ),
+                        "claim_ids": [cid] if cid else [],
+                    }
+                else:
+                    if not seen[key].get("title") and title:
+                        seen[key]["title"] = title
+                    if not seen[key].get("source_url") and url:
+                        seen[key]["source_url"] = url
+                    if cid and cid not in seen[key]["claim_ids"]:
+                        seen[key]["claim_ids"].append(cid)
+
+                if len(seen) >= 50:
+                    break
+            if len(seen) >= 50:
+                break
         return list(seen.values())
 
     # ── Helpers ─────────────────────────────────────────────────────────
 
     @staticmethod
-    def _cite_evidence(evidence: Dict[str, Any]) -> str:
+    def _norm_url(url: str) -> str:
+        raw = (url or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urlparse(raw)
+            host = parsed.netloc.lower()
+            if host.startswith("www."):
+                host = host[4:]
+            path = parsed.path.rstrip("/") or "/"
+            return f"{host}{path}"
+        except Exception:
+            return raw.lower().rstrip("/")
+
+    @staticmethod
+    def _title_from_url(url: str) -> str:
+        raw = (url or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urlparse(raw)
+            host = parsed.netloc.lower().removeprefix("www.")
+            path = parsed.path.strip("/")
+            if path:
+                short_path = "/" + path[:45] + ("..." if len(path) > 45 else "")
+                return f"{host} ({short_path})"
+            return host
+        except Exception:
+            return raw[:60]
+
+    @staticmethod
+    def _clean_quote(text: str, limit: int = 260) -> str:
+        if not text:
+            return ""
+        # Drop RAG dividers and raw Markdown heading hashes
+        cleaned = re.sub(r"[=\-_]{5,}(?:Query:[^\n]*)?", " ", text)
+        cleaned = re.sub(r"(?m)^#{1,6}\s+", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > limit:
+            cleaned = cleaned[:limit].rsplit(" ", 1)[0] + "..."
+        return cleaned
+
+    @classmethod
+    def _quote_sig(cls, text: str) -> str:
+        cleaned = cls._clean_quote(text, limit=180).lower()
+        return re.sub(r"\W+", "", cleaned)[:100]
+
+    @classmethod
+    def _cite_evidence(cls, evidence: Dict[str, Any]) -> str:
         """Render one evidence item as a cited sentence fragment."""
-        quote = evidence.get("quote", "")
-        if len(quote) > 300:
-            quote = quote[:300].rsplit(" ", 1)[0] + "..."
-        url = evidence.get("source_url", "")
-        doi = evidence.get("doi", "")
-        source = evidence.get("source_title", "") or url or "retrieved source"
+        quote = cls._clean_quote(str(evidence.get("quote", "") or ""), limit=260)
+        url = (evidence.get("source_url") or evidence.get("url") or "").strip()
+        doi = (evidence.get("doi") or "").strip()
+        source = (
+            evidence.get("source_title")
+            or evidence.get("title")
+            or cls._title_from_url(url)
+            or url
+            or "retrieved source"
+        )
         parts = [f'"{quote}"']
         if doi:
             parts.append(f"(DOI: {doi})")
@@ -743,7 +881,7 @@ class ReportGenerationService:
     def _md_escape(text: str) -> str:
         if not text:
             return ""
-        return text.replace("|", "\\|").replace("\n", " ")
+        return text.replace("|", " — ").replace("\n", " ").strip()
 
     @staticmethod
     def _escape_yaml(text: str) -> str:

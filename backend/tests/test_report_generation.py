@@ -626,3 +626,61 @@ class TestReportVersioningConcept:
         assert report.content_markdown.strip()
         assert "# Versioned Report" in report.content_markdown
         assert "## References" in report.content_markdown
+
+
+class TestReportDeduplicationAndMetadata:
+    def test_no_untitled_ghosts_or_repeated_quotes_across_claims(self):
+        service = ReportGenerationService()
+        shared_quote = (
+            "OpenAI and Google DeepMind opened Summer 2026 research internships "
+            "with stipend support for remote and hybrid engineering candidates."
+        )
+        context = ReportContext(
+            topic="AI Internships",
+            research_question="Which AI internships are open?",
+            claims=[
+                {"claim_id": "c1", "text": "OpenAI opened Summer 2026 research internships."},
+                {"claim_id": "c2", "text": "Google DeepMind opened engineering internships for 2026."},
+            ],
+            verification_results=[
+                {"claim_id": "c1", "status": ClaimStatus.SUPPORTED.value, "confidence": 0.9},
+                {"claim_id": "c2", "status": ClaimStatus.SUPPORTED.value, "confidence": 0.85},
+            ],
+            evidence_map={
+                "c1": [
+                    {
+                        "evidence_id": "e1",
+                        "quote": shared_quote,
+                        "url": "https://careers.example.org/ai-2026",
+                        "title": "AI Careers Guide",
+                        "stance": EvidenceStance.SUPPORTS.value,
+                        "strength": 0.9,
+                    },
+                    {
+                        "evidence_id": "e-ghost",
+                        "quote": "Orphan RAG snippet",
+                        "url": "",
+                        "title": "",
+                        "stance": EvidenceStance.SUPPORTS.value,
+                        "strength": 0.5,
+                    },
+                ],
+                "c2": [
+                    {
+                        "evidence_id": "e2",
+                        "quote": shared_quote,
+                        "url": "https://www.careers.example.org/ai-2026/",
+                        "title": "AI Careers Guide",
+                        "stance": EvidenceStance.SUPPORTS.value,
+                        "strength": 0.85,
+                    },
+                ],
+            },
+        )
+        report = service.generate(context)
+        md = report.content_markdown
+        assert "Untitled source" not in md
+        assert md.count(shared_quote) == 1
+        assert "Corroborated by sources already quoted above" in md
+        assert len(report.citations) == 1
+        assert report.citations[0]["title"] == "AI Careers Guide"
