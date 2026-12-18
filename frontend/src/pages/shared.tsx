@@ -1137,7 +1137,7 @@ export function SourcePanel({
     if (focusIndex && focusIndex > 0 && focusIndex <= sources.length) {
       const target = itemRefs.current[focusIndex - 1];
       if (target) {
-        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        target.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' });
       }
     }
   }, [focusIndex, sources.length]);
@@ -1146,7 +1146,7 @@ export function SourcePanel({
   if (sources.length === 0) return <EmptyState icon={<FileText className="h-5 w-5" />} title="No sources yet" hint="Sources appear here once retrieved by Search agents." />;
 
   return (
-    <ul className="space-y-3">
+    <ul className="w-full min-w-0 space-y-3">
       {sources.map((s, i) => {
         const isFocused = focusIndex === (i + 1);
         let domain = '';
@@ -1163,14 +1163,14 @@ export function SourcePanel({
             key={s.id || `src-${i}`}
             ref={(el) => { itemRefs.current[i] = el; }}
             className={cn(
-              "rounded-xl border transition-all duration-300 p-3.5 text-[13px]",
+              "min-w-0 overflow-hidden rounded-xl border transition-all duration-300 p-3.5 text-[13px]",
               isFocused
-                ? "border-[#FFFFFF] bg-[#221A13] ring-2 ring-[#FFFFFF]/50 shadow-lg shadow-[#FFFFFF]/10 scale-[1.01]"
+                ? "border-[#FFFFFF] bg-[#221A13] ring-2 ring-[#FFFFFF]/50 shadow-lg shadow-[#FFFFFF]/10"
                 : "border-[#222222] bg-[#0E0E0E] hover:border-[#2B2B2B]"
             )}
           >
-            <div className="flex items-start justify-between gap-2">
-              <span className="font-medium text-[#F5F5F5] leading-snug line-clamp-2">
+            <div className="flex min-w-0 items-start justify-between gap-2">
+              <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere] font-medium text-[#F5F5F5] leading-snug line-clamp-2">
                 {s.title ?? `Source ${i + 1}`}
               </span>
               <span className={cn(
@@ -1183,15 +1183,15 @@ export function SourcePanel({
               </span>
             </div>
 
-            <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5 text-[11px]">
               {domain && (
-                <span className="rounded bg-[#1A1410] px-1.5 py-0.5 text-[#A08F7D] font-mono border border-[#222222]">
+                <span className="max-w-full truncate rounded bg-[#1A1410] px-1.5 py-0.5 text-[#A08F7D] font-mono border border-[#222222]">
                   {domain}
                 </span>
               )}
               {s.source_type && <Badge>{s.source_type}</Badge>}
               <span className={cn(
-                "inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-medium text-[10px]",
+                "inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 font-medium text-[10px]",
                 isVerified
                   ? "bg-emerald-500/10 text-emerald-400 border border-emerald-500/30"
                   : isBroken
@@ -1207,24 +1207,24 @@ export function SourcePanel({
                 )}
               </span>
               {s.credibility_label && (
-                <span className="rounded bg-[#FFFFFF]/10 text-[#FFFFFF] px-1.5 py-0.5 text-[10px] border border-[#FFFFFF]/20">
+                <span className="max-w-full truncate rounded bg-[#FFFFFF]/10 text-[#FFFFFF] px-1.5 py-0.5 text-[10px] border border-[#FFFFFF]/20">
                   {s.credibility_label}
                 </span>
               )}
             </div>
 
             {s.url && (
-              <div className="mt-2.5 pt-2 border-t border-[#201A14] flex items-center justify-between text-[11px]">
+              <div className="mt-2.5 pt-2 border-t border-[#201A14] flex min-w-0 flex-wrap items-center justify-between gap-2 text-[11px]">
                 <a
                   href={s.url}
                   target="_blank"
                   rel="noreferrer noopener"
-                  className="inline-flex items-center gap-1 text-[#FFFFFF] hover:text-[#FFFFFF] transition-colors font-medium"
+                  className="inline-flex min-w-0 items-center gap-1 text-[#FFFFFF] hover:text-[#FFFFFF] transition-colors font-medium"
                 >
-                  <ExternalLink className="h-3 w-3" /> Open source
+                  <ExternalLink className="h-3 w-3 shrink-0" /> Open source
                 </a>
                 {s.published_at && (
-                  <span className="text-[#7A7A7A] text-[10px]">{s.published_at}</span>
+                  <span className="truncate text-[#7A7A7A] text-[10px]">{s.published_at}</span>
                 )}
               </div>
             )}

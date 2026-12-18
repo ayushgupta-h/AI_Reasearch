@@ -221,7 +221,7 @@ export function ReportViewer({
   );
 
   return (
-    <div className="mx-auto w-full max-w-5xl rounded-xl border border-white/15 bg-[#0D0D0D] px-6 py-8 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_24px_60px_-24px_rgba(0,0,0,0.9)] transition-colors duration-300 sm:px-10">
+    <div className="mx-auto w-full min-w-0 max-w-5xl overflow-hidden rounded-xl border border-white/15 bg-[#0D0D0D] px-5 py-7 shadow-[inset_0_1px_0_rgba(255,255,255,0.05),0_24px_60px_-24px_rgba(0,0,0,0.9)] transition-colors duration-300 sm:px-8 sm:py-8">
       {hasQualityStrip && (
         <div className="mb-5 flex flex-wrap items-center gap-2 border-b border-white/10 pb-4">
           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-400">

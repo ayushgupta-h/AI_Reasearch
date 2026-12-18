@@ -61,6 +61,7 @@ export function AppShell() {
   const location = useLocation();
   useEffect(() => { localStorage.setItem('rai-sidebar', collapsed ? '1' : '0'); }, [collapsed]);
   useEffect(() => { localStorage.setItem('rai-sidebar-width', String(sidebarWidth)); }, [sidebarWidth]);
+  useEffect(() => { window.scrollTo(0, 0); }, [location.pathname]);
 
   const startResize = (e: React.MouseEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -98,7 +99,7 @@ export function AppShell() {
     (API_BASE.includes('localhost') || API_BASE.includes('127.0.0.1'));
 
   return (
-    <div className="flex h-[100dvh] overflow-hidden bg-[#0F0F0E] text-[#F4F3EF]">
+    <div className="fixed inset-0 flex h-[100dvh] w-full overflow-hidden bg-[#0F0F0E] text-[#F4F3EF]">
       <aside className="relative hidden shrink-0 md:flex">
         <Sidebar
           collapsed={collapsed}
@@ -147,7 +148,7 @@ export function AppShell() {
           <button onClick={() => setMobileOpen(true)} className="cursor-pointer rounded-md p-2 text-[#B5B5B5] transition-colors hover:bg-[#141414] hover:text-[#F5F5F5]"><Menu className="h-5 w-5" /></button>
           <span className="font-serif text-sm font-semibold tracking-wide text-[#FFFFFF]">Quest</span>
         </div>
-        <main className="min-h-0 flex-1 overflow-y-auto pioneer-enter" key={location.pathname}><AppErrorBoundary>
+        <main className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden pioneer-enter" key={location.pathname}><AppErrorBoundary>
           <Suspense fallback={<RouteFallback />}>
             <Outlet />
           </Suspense>
@@ -588,7 +589,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     try {
       sessionStorage.removeItem(`pending_research_${sessionId}`);
-    } catch (_) {}
+    } catch (_) { }
   }, [sessionId]);
 
   const pendingQuery = pendingMeta?.query ?? null;
@@ -605,7 +606,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     try {
       sessionStorage.setItem(`quest_followups_${sessionId}`, JSON.stringify(followUps.slice(-40)));
-    } catch (_) {}
+    } catch (_) { }
   }, [followUps, sessionId]);
   const [chatBusy, setChatBusy] = useState(false);
   const [railTab, setRailTab] = useState<'sources' | 'evidence'>('sources');
@@ -653,7 +654,7 @@ function SessionView({ sessionId }: { sessionId: string }) {
     if (!done) return;
     try {
       sessionStorage.removeItem(`pending_research_${sessionId}`);
-    } catch (_) {}
+    } catch (_) { }
     if (pendingMeta) setPendingMeta(null);
     qc.invalidateQueries({ queryKey: ['session', sessionId] });
     qc.invalidateQueries({ queryKey: ['sessions'] });
@@ -772,12 +773,12 @@ function SessionView({ sessionId }: { sessionId: string }) {
   if ((isError || !session) && !pendingQuery) return <EmptyState title="Session not found" hint="This session may not exist or does not belong to your account." />;
 
   return (
-    <div className="flex h-full">
-      <div className="flex min-w-0 flex-1 flex-col bg-[#0F0F0E]">
-        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto scroll-smooth">
-          <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-8">
+    <div className="flex h-full min-h-0 w-full overflow-hidden">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[#0F0F0E]">
+        <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden scroll-smooth">
+          <div className="mx-auto w-full max-w-4xl min-w-0 space-y-6 px-4 py-8 sm:px-6">
             <header className="border-b border-[#262624] pb-4">
-              <h1 className="font-serif text-2xl font-medium text-[#F4F3EF]">{titleFromQuery(displayTitle)}</h1>
+              <h1 className="font-serif text-2xl font-medium text-[#F4F3EF] break-words [overflow-wrap:anywhere]">{titleFromQuery(displayTitle)}</h1>
               <p className="mt-1 text-xs text-[#9C9A94]">Session {sessionId.slice(0, 10)} · Status: <StatusBadge status={displayStatus} /></p>
             </header>
 
@@ -788,8 +789,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
                 transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
                 className="flex justify-end"
               >
-                <div className="max-w-[88%] rounded-3xl bg-[#222220] px-4 py-2.5 text-[15px] text-[#F4F3EF]">
-                  <p className="whitespace-pre-wrap leading-relaxed">{initialQuery}</p>
+                <div className="max-w-[88%] min-w-0 rounded-3xl bg-[#222220] px-4 py-2.5 text-[15px] text-[#F4F3EF]">
+                  <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">{initialQuery}</p>
                 </div>
               </motion.div>
             )}
@@ -869,12 +870,12 @@ function SessionView({ sessionId }: { sessionId: string }) {
                     <div
                       className={cn(
                         m.role === 'user'
-                          ? 'max-w-[85%] rounded-3xl bg-[#222220] px-4 py-2.5 text-[15px] text-[#F4F3EF]'
-                          : 'w-full py-1 text-[#F4F3EF]'
+                          ? 'max-w-[85%] min-w-0 rounded-3xl bg-[#222220] px-4 py-2.5 text-[15px] text-[#F4F3EF]'
+                          : 'w-full min-w-0 py-1 text-[#F4F3EF]'
                       )}
                     >
                       {m.role === 'user' ? (
-                        <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
+                        <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere] leading-relaxed">{m.content}</p>
                       ) : (
                         <ChatGptResearchTurn
                           content={m.content}
@@ -916,8 +917,8 @@ function SessionView({ sessionId }: { sessionId: string }) {
           </div>
         </div>
 
-        <div className="border-t border-[#262624] bg-[#0F0F0E] px-4 py-3.5">
-          <div className="mx-auto max-w-3xl">
+        <div className="shrink-0 border-t border-[#262624] bg-[#0F0F0E] px-4 py-3">
+          <div className="mx-auto max-w-4xl">
             {done || Boolean(liveReportContent) ? (
               <ResearchComposer variant="followup" disabled={chatBusy} onSubmit={sendFollowUp} />
             ) : (
@@ -927,12 +928,12 @@ function SessionView({ sessionId }: { sessionId: string }) {
         </div>
       </div>
 
-      <aside className="hidden w-80 shrink-0 flex-col border-l border-[#1F1F1F]/80 lg:flex bg-[#080808]">
-        <div className="p-4">
+      <aside className="hidden w-80 shrink-0 min-w-0 flex-col overflow-hidden border-l border-[#1F1F1F]/80 lg:flex bg-[#080808]">
+        <div className="shrink-0 p-4 pb-3">
           <Tabs active={railTab} onChange={(t) => setRailTab(t as typeof railTab)}
             tabs={[{ id: 'sources', label: 'Sources' }, { id: 'evidence', label: 'Evidence' }]} />
         </div>
-        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden p-4 pt-1">
           {railTab === 'sources' && <SourcePanel sessionId={sessionId} focusIndex={focusSource} fallbackSources={liveSources} />}
           {railTab === 'evidence' && <EvidencePanel sessionId={sessionId} fallbackClaims={liveClaims} />}
         </div>
@@ -954,16 +955,19 @@ function EvidencePanel({
   if (isLoading && claims.length === 0) return <Spinner />;
   if (claims.length === 0) return <EmptyState title="No claims extracted yet" hint="Evidence claims appear here once cross-verified." />;
   return (
-    <ul className="space-y-2 text-xs">
-      {claims.map((c, i) => (
-        <li key={c.id || `claim-${i}`} className="rounded-lg border border-[#2B2B2B] bg-[#0E0E0E] p-3 text-[#B5B5B5]">
-          <div className="flex justify-between items-center mb-1">
-            <StatusBadge status={c.verification_status || c.status || 'verified'} />
-            {c.confidence != null && <span className="font-mono text-[#FFFFFF]">{(Number(c.confidence) * 100).toFixed(0)}% conf</span>}
-          </div>
-          <p className="text-[#F5F5F5] font-medium leading-snug">{c.text || (c as any).conclusion || (c as any).claim_text}</p>
-        </li>
-      ))}
+    <ul className="w-full min-w-0 space-y-2.5 text-xs">
+      {claims.map((c, i) => {
+        const rawText = String(c.text || (c as any).conclusion || (c as any).claim_text || '').replace(/\*\*/g, '');
+        return (
+          <li key={c.id || `claim-${i}`} className="min-w-0 overflow-hidden rounded-lg border border-[#2B2B2B] bg-[#0E0E0E] p-3 text-[#B5B5B5]">
+            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+              <StatusBadge status={c.verification_status || c.status || 'verified'} />
+              {c.confidence != null && <span className="shrink-0 font-mono text-[#FFFFFF]">{(Number(c.confidence) * 100).toFixed(0)}% conf</span>}
+            </div>
+            <p className="min-w-0 break-words [overflow-wrap:anywhere] text-[#F5F5F5] font-medium leading-relaxed">{rawText}</p>
+          </li>
+        );
+      })}
     </ul>
   );
 }

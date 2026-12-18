@@ -789,7 +789,7 @@ function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
           target="_blank"
           rel="noreferrer"
           className={cn(
-            "text-[var(--chatcn-fg)] decoration-[var(--chatcn-border-strong)] underline decoration-1 underline-offset-[0.22em]",
+            "break-words [overflow-wrap:anywhere] text-[var(--chatcn-fg)] decoration-[var(--chatcn-border-strong)] underline decoration-1 underline-offset-[0.22em]",
             "ease-[var(--chatcn-ease-standard)] hover:decoration-[var(--chatcn-accent)] chatcn-focus rounded-[2px] transition-[text-decoration-color] duration-150",
           )}
         >
@@ -842,7 +842,7 @@ function renderInline(text: string, ctx: InlineContext): React.ReactNode[] {
       out.push(
         <code
           key={key++}
-          className="bg-[var(--chatcn-fill)] text-[var(--chatcn-primary-hover)] rounded-[var(--chatcn-radius-xs)] px-1 py-px font-mono text-[0.875em] whitespace-nowrap"
+          className="bg-[var(--chatcn-fill)] text-[var(--chatcn-primary-hover)] rounded-[var(--chatcn-radius-xs)] px-1 py-px font-mono text-[0.875em] break-words [overflow-wrap:anywhere]"
         >
           {code}
         </code>,
@@ -937,7 +937,7 @@ function ReportBlock({
   if (typeof block === "string" || block.type === "p") {
     const text = typeof block === "string" ? block : block.text
     return (
-      <p className="text-[var(--chatcn-fg-muted)] text-pretty">
+      <p className="min-w-0 break-words [overflow-wrap:anywhere] text-[var(--chatcn-fg-muted)] text-pretty">
         {renderInline(text, ctx)}
         {caret}
       </p>
@@ -946,7 +946,7 @@ function ReportBlock({
   switch (block.type) {
     case "h3":
       return (
-        <h3 className="text-[1.0625rem]/[1.5rem] tracking-[-0.01em] text-[var(--chatcn-fg)] mt-6 font-semibold text-balance">
+        <h3 className="min-w-0 break-words [overflow-wrap:anywhere] text-[1.0625rem]/[1.5rem] tracking-[-0.01em] text-[var(--chatcn-fg)] mt-6 font-semibold text-balance">
           {block.text}
           {caret}
         </h3>
@@ -956,14 +956,14 @@ function ReportBlock({
       return (
         <List
           className={cn(
-            "text-[var(--chatcn-fg-muted)] flex flex-col gap-2 ps-6",
+            "min-w-0 break-words [overflow-wrap:anywhere] text-[var(--chatcn-fg-muted)] flex flex-col gap-2 ps-6",
             block.ordered
               ? "marker:text-[var(--chatcn-fg-subtle)] list-decimal marker:tabular-nums"
               : "marker:text-[var(--chatcn-accent)] list-disc",
           )}
         >
           {block.items.map((item, i) => (
-            <li key={i} className="ps-1 text-pretty">
+            <li key={i} className="min-w-0 ps-1 break-words [overflow-wrap:anywhere] text-pretty">
               {renderInline(item, ctx)}
               {i === block.items.length - 1 ? caret : null}
             </li>
@@ -973,13 +973,13 @@ function ReportBlock({
     }
     case "quote":
       return (
-        <figure className="border-[var(--chatcn-accent)] border-s-2 ps-5">
-          <blockquote className="text-[var(--chatcn-fg)] italic text-pretty [hanging-punctuation:first]">
+        <figure className="min-w-0 border-[var(--chatcn-accent)] border-s-2 ps-5">
+          <blockquote className="min-w-0 break-words [overflow-wrap:anywhere] text-[var(--chatcn-fg)] italic text-pretty [hanging-punctuation:first]">
             {renderInline(block.text, ctx)}
             {block.cite ? null : caret}
           </blockquote>
           {block.cite ? (
-            <figcaption className="text-[0.8125rem]/[1.25rem] text-[var(--chatcn-fg-subtle)] mt-2">
+            <figcaption className="min-w-0 break-words [overflow-wrap:anywhere] text-[0.8125rem]/[1.25rem] text-[var(--chatcn-fg-subtle)] mt-2">
               {renderInline(block.cite, ctx)}
               {caret}
             </figcaption>
@@ -1015,7 +1015,7 @@ function ReportBlock({
                     <td
                       key={c}
                       className={cn(
-                        "py-2.5 pe-4 align-top text-pretty last:pe-0",
+                        "py-2.5 pe-4 align-top break-words [overflow-wrap:anywhere] text-pretty last:pe-0",
                         c === 0 ? "text-[var(--chatcn-fg)] font-medium" : "text-[var(--chatcn-fg-muted)]",
                       )}
                     >
@@ -1090,7 +1090,16 @@ export function ResearchReport({
 
   const jumpTo = (el: HTMLElement | null, keyboard: boolean) => {
     if (!el) return
-    el.scrollIntoView({ behavior: keyboard || reduced() ? "auto" : "smooth", block: "start" })
+    const behavior: ScrollBehavior = keyboard || reduced() ? "auto" : "smooth"
+    const parent = getChatcnScrollParent(el)
+    if (parent) {
+      const parentRect = parent.getBoundingClientRect()
+      const elRect = el.getBoundingClientRect()
+      const targetTop = Math.max(0, parent.scrollTop + (elRect.top - parentRect.top) - 24)
+      parent.scrollTo({ top: targetTop, behavior })
+    } else {
+      el.scrollIntoView({ behavior, block: "nearest" })
+    }
     el.focus({ preventScroll: true })
   }
 
@@ -1133,15 +1142,15 @@ export function ResearchReport({
     >
       <div
         className={cn(
-          "grid min-w-0 grid-cols-1 gap-x-10",
-          toc && "lg:grid-cols-[11rem_minmax(0,1fr)]",
+          "grid min-w-0 grid-cols-1 gap-x-7",
+          toc && "xl:grid-cols-[10.5rem_minmax(0,1fr)]",
         )}
       >
         {toc ? (
           <nav
             aria-label="Contents"
             data-slot="research-report-toc"
-            className="sticky top-8 hidden self-start lg:block"
+            className="sticky top-8 hidden self-start xl:block"
           >
             <p className="text-[0.75rem]/[1rem] text-[var(--chatcn-fg-subtle)] mb-3 font-medium">Contents</p>
             <ol className="flex flex-col">
@@ -1177,13 +1186,13 @@ export function ResearchReport({
           </nav>
         ) : null}
 
-        <div className="max-w-[68ch] min-w-0">
-          <header className="flex flex-col gap-4 pb-2">
-            <h1 className="font-serif text-[2rem]/[2.5rem] tracking-[-0.028em] text-[var(--chatcn-fg)] font-semibold text-balance">
+        <div className="w-full min-w-0 max-w-full break-words [overflow-wrap:anywhere]">
+          <header className="flex min-w-0 flex-col gap-4 pb-2">
+            <h1 className="break-words [overflow-wrap:anywhere] font-serif text-[2rem]/[2.5rem] tracking-[-0.028em] text-[var(--chatcn-fg)] font-semibold text-balance">
               {title}
             </h1>
             {dek ? (
-              <p className="text-[1.125rem]/[1.625rem] tracking-[-0.015em] text-[var(--chatcn-fg-muted)] text-pretty">
+              <p className="break-words [overflow-wrap:anywhere] text-[1.125rem]/[1.625rem] tracking-[-0.015em] text-[var(--chatcn-fg-muted)] text-pretty">
                 {renderInline(dek, ctx)}
               </p>
             ) : null}
@@ -1234,14 +1243,14 @@ export function ResearchReport({
                 aria-labelledby={sectionDomId(section.id)}
                 className="ease-[var(--chatcn-ease-out-soft)] transition-opacity duration-150"
               >
-                <h2
-                  id={sectionDomId(section.id)}
-                  tabIndex={-1}
-                  className="font-serif text-[1.375rem]/[1.75rem] tracking-[-0.018em] text-[var(--chatcn-fg)] mt-10 mb-4 scroll-mt-8 font-semibold text-balance outline-none"
-                >
-                  {section.title}
-                </h2>
-                <div className="flex flex-col gap-5">
+                  <h2
+                    id={sectionDomId(section.id)}
+                    tabIndex={-1}
+                    className="break-words [overflow-wrap:anywhere] font-serif text-[1.375rem]/[1.75rem] tracking-[-0.018em] text-[var(--chatcn-fg)] mt-10 mb-4 scroll-mt-8 font-semibold text-balance outline-none"
+                  >
+                    {section.title}
+                  </h2>
+                  <div className="flex min-w-0 flex-col gap-5">
                   {section.blocks.map((block, b) => (
                     <ReportBlock
                       key={b}
@@ -1282,7 +1291,7 @@ export function ResearchReport({
                         rel="noreferrer"
                         data-flash={flash === n || undefined}
                         className={cn(
-                          "chatcn-focus rounded-[var(--chatcn-radius-md)] -mx-2 grid scroll-mt-8 grid-cols-[1.5rem_1fr] gap-x-2 px-2 py-2.5",
+                          "chatcn-focus rounded-[var(--chatcn-radius-md)] -mx-2 grid min-w-0 overflow-hidden scroll-mt-8 grid-cols-[1.5rem_minmax(0,1fr)] gap-x-2 px-2 py-2.5",
                           "ease-[var(--chatcn-ease-standard)] transition-colors duration-150",
                           "hover:bg-[var(--chatcn-fill-hover)] data-[flash]:bg-[var(--chatcn-fill-active)]",
                         )}
@@ -1291,7 +1300,7 @@ export function ResearchReport({
                           {n}
                         </span>
                         <span className="flex min-w-0 flex-col gap-0.5">
-                          <span className="text-[0.875rem]/[1.25rem] tracking-[-0.003em] text-[var(--chatcn-fg)] font-medium text-pretty">
+                          <span className="break-words [overflow-wrap:anywhere] text-[0.875rem]/[1.25rem] tracking-[-0.003em] text-[var(--chatcn-fg)] font-medium text-pretty">
                             {source.title ?? domain}
                           </span>
                           <span className="flex min-w-0 items-center gap-1.5">
