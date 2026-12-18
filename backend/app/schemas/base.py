@@ -67,7 +67,7 @@ Title = Annotated[str, StringConstraints(min_length=3, max_length=200, strip_whi
 ShortText = Annotated[str, StringConstraints(min_length=1, max_length=500, strip_whitespace=True)]
 MediumText = Annotated[str, StringConstraints(min_length=1, max_length=2_000, strip_whitespace=True)]
 LongText = Annotated[str, StringConstraints(min_length=1, max_length=20_000, strip_whitespace=True)]
-MarkdownContent = Annotated[str, StringConstraints(min_length=1, max_length=200_000)]
+MarkdownContent = Annotated[str, StringConstraints(min_length=1, max_length=500_000)]
 Tag = Annotated[
     str,
     StringConstraints(min_length=1, max_length=40, pattern=r"^[A-Za-z0-9][A-Za-z0-9 _.-]*$"),

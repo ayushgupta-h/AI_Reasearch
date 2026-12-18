@@ -56,6 +56,17 @@ class SessionService:
             logger.error("session.delete_failed", extra={"error_code": "database_unavailable"})
             raise DatabaseError("Could not delete the research session.") from exc
 
+    def update_report_content(
+        self, session_id: str, report_content: str, user_id: Optional[str] = None
+    ) -> bool:
+        try:
+            return self._manager.update_report_content(
+                session_id, report_content, user_id=user_id
+            )
+        except sqlite3.Error as exc:
+            logger.error("session.update_failed", extra={"error_code": "database_unavailable"})
+            raise DatabaseError("Could not update the research report content.") from exc
+
     def save_session(
         self,
         state: Dict[str, Any],

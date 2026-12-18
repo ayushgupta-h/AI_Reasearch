@@ -1153,6 +1153,7 @@ export function HistoryPage() {
 
 export function ReportEditorPage() {
   const { sessionId = '' } = useParams();
+  const qc = useQueryClient();
   const toast = useToast();
   const { data: session } = useSession(sessionId);
   const { data: report, isLoading } = useReport(sessionId, session?.saved_report_path);
@@ -1162,7 +1163,10 @@ export function ReportEditorPage() {
   const [dirty, setDirty] = useState(false);
   const [preview, setPreview] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [version, setVersion] = useState<number>(1);
+  const [activeReportId, setActiveReportId] = useState<string>('');
   const [exportingFmt, setExportingFmt] = useState<'pdf' | 'docx' | 'markdown' | null>(null);
+  const hydratedSessionRef = useRef<string>('');
 
   const resolvedTitle = report?.title || session?.title || session?.topic || 'Research Report';
 
@@ -1182,19 +1186,47 @@ export function ReportEditorPage() {
   };
 
   useEffect(() => {
+    if (hydratedSessionRef.current !== sessionId) {
+      setContent('');
+      setDirty(false);
+      setVersion(1);
+      setActiveReportId('');
+    }
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (report?.id) setActiveReportId(report.id);
+    if (typeof report?.version === 'number') setVersion(report.version);
+
     const text = report?.content || (session as any)?.report_content || (session as any)?.content || (session as any)?.report;
-    if (text) {
+    if (text && (hydratedSessionRef.current !== sessionId || (!dirty && !content))) {
       setContent(text);
       setDirty(false);
+      hydratedSessionRef.current = sessionId;
     }
-  }, [report, session]);
+  }, [report, session, sessionId, dirty, content]);
 
   const save = async () => {
+    if (!content.trim()) {
+      toast.push('Report content cannot be empty.', 'error');
+      return;
+    }
     setSaving(true);
     try {
-      await api.post(API.reports.update(String(report?.id || sessionId)), { content_markdown: content });
+      const targetId = String(activeReportId || report?.id || sessionId);
+      const res = await api.post(API.reports.update(targetId), { content_markdown: content });
+      const saved = res.data as { report_id?: string; version?: number; content_markdown?: string } | undefined;
+      const nextVersion = typeof saved?.version === 'number' ? saved.version : version + 1;
+      if (saved?.report_id) setActiveReportId(saved.report_id);
+      setVersion(nextVersion);
+      if (saved?.content_markdown) setContent(saved.content_markdown);
       setDirty(false);
-      toast.push('Report updated.', 'success');
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: ['report', sessionId] }),
+        qc.invalidateQueries({ queryKey: ['session', sessionId] }),
+        qc.invalidateQueries({ queryKey: ['sessions'] }),
+      ]);
+      toast.push(`Saved Version ${nextVersion}.`, 'success');
     } catch (e) { toast.push(apiError(e), 'error'); }
     finally { setSaving(false); }
   };
@@ -1206,7 +1238,10 @@ export function ReportEditorPage() {
       <div className="flex items-center justify-between border-b border-[#222222] bg-[#0A0A0A] px-6 py-3">
         <div>
           <h2 className="font-serif text-lg font-semibold text-[#FFFFFF]">{report?.title || session?.title || session?.topic || 'Research Report'}</h2>
-          <p className="text-xs text-[#7A7A7A]">Version {report?.version ?? 1} · {report?.verification_status || 'verified'}</p>
+          <p className="text-xs text-[#7A7A7A]">
+            Version {version} · {report?.verification_status || 'verified'}
+            {dirty ? <span className="ml-2 text-amber-400">· Unsaved changes</span> : <span className="ml-2 text-emerald-400/80">· Saved</span>}
+          </p>
         </div>
         <div className="flex items-center gap-2">
           <Button size="sm" onClick={() => setPreview(!preview)}>{preview ? 'Edit Markdown' : 'Preview'}</Button>

@@ -455,6 +455,59 @@ class SessionManager:
 
         return None
 
+    def update_report_content(
+        self, session_id: str, report_content: str, user_id: Optional[str] = None
+    ) -> bool:
+        """Persist edited Markdown content back onto the SQLite/PostgreSQL session record."""
+        sid = str(session_id or "").strip()
+        if not sid:
+            return False
+
+        updated = False
+        saved_report_path: Optional[str] = None
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT session_id, user_id, saved_report_path FROM research_sessions WHERE session_id = ?",
+                (sid,),
+            ).fetchone()
+            if row is not None:
+                row_uid = str(row["user_id"] or "").strip()
+                if user_id and row_uid and row_uid != user_id:
+                    return False
+                conn.execute(
+                    "UPDATE research_sessions SET report_content = ? WHERE session_id = ?",
+                    (report_content, sid),
+                )
+                saved_report_path = row["saved_report_path"]
+                updated = True
+
+        if saved_report_path:
+            try:
+                candidate = Path(str(saved_report_path)).resolve()
+                allowed_roots = [Path(self.db_path).resolve().parent]
+                try:
+                    from app.config import REPORTS_DIR
+                    allowed_roots.append(REPORTS_DIR.resolve())
+                except Exception:
+                    pass
+                if (
+                    candidate.suffix.lower() == ".md"
+                    and candidate.is_file()
+                    and any(root in candidate.parents for root in allowed_roots)
+                ):
+                    candidate.write_text(report_content, encoding="utf-8")
+            except Exception:
+                pass
+
+        try:
+            from app.infrastructure.postgres_bridge import update_session_report_content
+            if update_session_report_content(sid, report_content, user_id=user_id):
+                updated = True
+        except Exception:
+            pass
+
+        return updated
+
     def delete_session(self, session_id: str, user_id: Optional[str] = None) -> bool:
         """Delete a session record. Returns True if a row was deleted."""
         with self._connect() as conn:

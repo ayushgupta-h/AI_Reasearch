@@ -439,3 +439,58 @@ class TestPipelineRegistration:
 
         version = manager.list_versions(report["report_id"], "user-a")[0]
         assert "Real pipeline output." in version["content_markdown"]
+
+
+class TestSessionReportEditing:
+    @pytest.mark.parametrize(
+        "session_id",
+        [str(uuid.uuid4()), uuid.uuid4().hex],
+    )
+    def test_save_version_by_session_id_bootstraps_preserves_hr_and_syncs_session(
+        self, client, app, user_state, session_id: str
+    ) -> None:
+        session_mgr = app.state.container.sessions
+        session_mgr.save_session(
+            {
+                "session_id": session_id,
+                "topic": "Editable session report",
+                "final_report": "# Initial Report\n\nOriginal paragraph.",
+                "status": "completed",
+            },
+            user_id="user-a",
+        )
+
+        edited_markdown = (
+            "# Edited Report\n\nSection one.\n\n---\n\nKept between horizontal rules.\n\n---\n\nFinal thoughts."
+        )
+        res = client.post(
+            f"/reports/{session_id}/versions",
+            json={"content_markdown": edited_markdown},
+        )
+        assert res.status_code == 201, res.text
+        body = res.json()
+        assert body["version"] == 2
+        assert body["content_markdown"] == edited_markdown
+
+        # Session record and GET /research/{session_id} now reflect the edited markdown
+        saved_sess = session_mgr.get_session(session_id, user_id="user-a")
+        assert saved_sess is not None
+        assert "Kept between horizontal rules." in saved_sess["report_content"]
+
+        # Subsequent edit increments cleanly to v3
+        second_edit = "# Edited Report v3\n\nThird revision."
+        res_v3 = client.post(
+            f"/reports/{session_id}/versions",
+            json={"content_markdown": second_edit},
+        )
+        assert res_v3.status_code == 201, res_v3.text
+        assert res_v3.json()["version"] == 3
+        assert res_v3.json()["content_markdown"] == second_edit
+
+        # Other users cannot edit or hijack user-a's session report
+        user_state["user_id"] = "user-b"
+        forbidden = client.post(
+            f"/reports/{session_id}/versions",
+            json={"content_markdown": "# Hijacked"},
+        )
+        assert forbidden.status_code == 404

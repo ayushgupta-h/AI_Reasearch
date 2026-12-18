@@ -223,6 +223,7 @@ class ServiceContainer:
                 self.projects,
                 self.agent_history,
                 self.reports,
+                self.sessions,
             )
         return self._report_management
 

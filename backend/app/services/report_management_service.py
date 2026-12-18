@@ -42,6 +42,7 @@ from app.schemas.requests import ExportRequest
 from app.services.agent_history_service import AgentHistoryService
 from app.services.project_service import ProjectService
 from app.services.report_service import ReportService
+from app.services.session_service import SessionService
 
 logger = get_logger("app.services.report_management")
 
@@ -75,12 +76,14 @@ class ReportManagementService:
         projects: Optional[ProjectService] = None,
         history: Optional[AgentHistoryService] = None,
         exporter: Optional[ReportService] = None,
+        sessions: Optional[SessionService] = None,
     ) -> None:
         self._repository = repository
         self._storage = storage
         self._projects = projects
         self._history = history
         self._exporter = exporter
+        self._sessions = sessions
 
     # ── Creation ──────────────────────────────────────────────────────────
 
@@ -230,12 +233,45 @@ class ReportManagementService:
         payload: ReportVersionCreateRequest,
     ) -> Dict[str, Any]:
         owner = self._require_owner(owner_id)
-        report = self._require_report(report_id, owner)
-        content = clean_report_markdown(payload.content_markdown)
-        if not content.strip():
-            content = payload.content_markdown.strip()
+        content = (payload.content_markdown or "").strip()
         if not content:
             raise BadRequestError("Cannot create an empty report version.")
+
+        report = self._repository.get_report(report_id, owner)
+        if report is None:
+            rows, _ = self._repository.list_reports(
+                research_id=report_id, owner_id=owner, limit=1, offset=0
+            )
+            if rows:
+                report = rows[0]
+                report_id = report["report_id"]
+
+        if report is None:
+            sess = self._find_owned_session(report_id, owner)
+            if sess is None:
+                raise NotFoundError("Report not found.")
+            raw_title = str(sess.get("topic") or sess.get("title") or "Research Report").strip()
+            if len(raw_title) < _MIN_TITLE:
+                raw_title = "Research Report"
+            title = raw_title[:_MAX_TITLE]
+            initial_content = (
+                str(
+                    sess.get("report_content")
+                    or sess.get("content")
+                    or sess.get("final_report")
+                    or ""
+                ).strip()
+                or content
+            )
+            report = self.create_report(
+                owner,
+                report_id,
+                title,
+                initial_content,
+                critic_score=payload.critic_score,
+                verification_status=payload.verification_status,
+            )
+            report_id = report["report_id"]
 
         number = int(report["version"]) + 1
         version_id = uuid.uuid4().hex
@@ -273,6 +309,8 @@ class ReportManagementService:
             self._repository.delete_version(version_id, owner)
             self._safe_delete(storage_key)
             raise
+
+        self._sync_session_report_content(report["research_id"], content, owner)
 
         # Prior versions, including approved ones, remain untouched.
         logger.info(
@@ -395,6 +433,40 @@ class ReportManagementService:
         if row is None:
             raise NotFoundError("Report not found.")
         return row
+
+    def _find_owned_session(
+        self, session_id: str, owner: str
+    ) -> Optional[Dict[str, Any]]:
+        if self._sessions is not None:
+            try:
+                sess = self._sessions.get_session(session_id, user_id=owner)
+                if sess is not None:
+                    return sess
+            except Exception:
+                pass
+        try:
+            from app.infrastructure.postgres_bridge import get_session_by_id
+
+            return get_session_by_id(session_id, user_id=owner)
+        except Exception:
+            return None
+
+    def _sync_session_report_content(
+        self, research_id: str, content: str, owner: str
+    ) -> None:
+        if self._sessions is not None:
+            try:
+                self._sessions.update_report_content(
+                    research_id, content, user_id=owner
+                )
+            except Exception:
+                pass
+        try:
+            from app.infrastructure.postgres_bridge import update_session_report_content
+
+            update_session_report_content(research_id, content, user_id=owner)
+        except Exception:
+            pass
 
     def _ensure_research_owned(self, research_id: str, owner: str) -> None:
         if self._projects is not None:

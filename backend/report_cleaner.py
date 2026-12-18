@@ -19,8 +19,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 # Regex patterns matching YAML frontmatter and unfenced metadata headers
-_FRONTMATTER_FENCED = re.compile(r"^---\s*\n.*?\n---\s*\n?", re.DOTALL)
-_FRONTMATTER_ANYWHERE = re.compile(r"\n---\s*\n.*?\n---\s*\n?", re.DOTALL)
+_FRONTMATTER_FENCED = re.compile(r"^---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
+_FRONTMATTER_ANYWHERE = re.compile(r"\n---\s*\n(.*?)\n---\s*\n?", re.DOTALL)
 
 # Loose metadata lines (e.g. title: "..." generated_at: "..." provider: "...")
 _METADATA_LINE_PATTERN = re.compile(
@@ -64,6 +64,16 @@ def extract_frontmatter_dict(markdown: str) -> Tuple[Dict[str, Any], str]:
     return metadata, content
 
 
+def _is_yaml_metadata_block(inner: str) -> bool:
+    """Return True only when a ``--- ... ---`` block looks like YAML metadata."""
+    lines = [ln.strip() for ln in inner.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    if _METADATA_LINE_PATTERN.search(inner):
+        return True
+    return all(re.match(r"^[a-z_][a-z0-9_]*:\s+.+$", ln) for ln in lines)
+
+
 def clean_report_markdown(markdown: str) -> str:
     """Normalize and strip all internal metadata, duplicate frontmatters, and debug appendices.
 
@@ -75,9 +85,15 @@ def clean_report_markdown(markdown: str) -> str:
 
     text = markdown.strip()
 
-    # 1. Strip fenced YAML frontmatters
-    text = _FRONTMATTER_FENCED.sub("", text)
-    text = _FRONTMATTER_ANYWHERE.sub("\n\n", text)
+    # 1. Strip fenced YAML frontmatters without destroying Markdown `---` dividers
+    text = _FRONTMATTER_FENCED.sub(
+        lambda m: "" if _is_yaml_metadata_block(m.group(1)) else m.group(0),
+        text,
+    )
+    text = _FRONTMATTER_ANYWHERE.sub(
+        lambda m: "\n\n" if _is_yaml_metadata_block(m.group(1)) else m.group(0),
+        text,
+    )
 
     # 2. Strip any unfenced loose metadata headers (often created during multi-revision concatenations)
     text = _METADATA_LINE_PATTERN.sub("", text)

@@ -31,7 +31,10 @@ from app.services.report_management_service import ReportManagementService
 
 
 class Hex32Convertor(Convertor):
-    regex = "[a-f0-9]{32}"
+    regex = (
+        r"(?:[a-fA-F0-9]{32}"
+        r"|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    )
 
     def convert(self, value: str) -> str:
         return value
@@ -48,9 +51,9 @@ except ValueError:
 
 router = APIRouter(tags=["Reports"])
 
-_REPORT_ID = r"^(?:[a-f0-9]{32}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
-ReportIdPath = Path(..., pattern=r"^[a-f0-9]{32}$", description="Report id.")
-VersionIdPath = Path(..., pattern=r"^[a-f0-9]{32}$", description="Version id.")
+_REPORT_ID = r"^(?:[a-fA-F0-9]{32}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$"
+ReportIdPath = Path(..., pattern=_REPORT_ID, description="Report or research id.")
+VersionIdPath = Path(..., pattern=r"^[a-fA-F0-9]{32}$", description="Version id.")
 ResearchIdPath = Path(..., pattern=_REPORT_ID, description="Research id.")
 
 _ERRORS = {

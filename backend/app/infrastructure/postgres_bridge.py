@@ -625,6 +625,44 @@ def delete_session(session_id: str, user_id: Optional[str] = None) -> None:
         logger.warning(f"Failed to delete session from PostgreSQL: {exc}")
 
 
+def update_session_report_content(
+    session_id: str,
+    report_content: str,
+    user_id: Optional[str] = None,
+) -> bool:
+    """Update persisted Markdown report_content for a session in PostgreSQL and cache."""
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+
+    updated = False
+    cached = _LOCAL_SAVED_SESSIONS.get(sid)
+    if cached is not None:
+        cached_uid = str(cached.get("user_id") or "").strip()
+        if not user_id or not cached_uid or cached_uid == user_id:
+            cached["report_content"] = report_content
+            updated = True
+
+    engine = _get_engine()
+    if not engine:
+        return updated
+
+    init_postgres_schema()
+    try:
+        sql = "UPDATE app_sessions SET report_content = :content WHERE session_id = :sid"
+        params: Dict[str, Any] = {"content": report_content, "sid": sid}
+        if user_id:
+            sql += " AND (user_id = :uid OR user_id IS NULL OR user_id = '')"
+            params["uid"] = user_id
+        with engine.begin() as conn:
+            res = conn.execute(text(sql), params)
+            if getattr(res, "rowcount", 0):
+                updated = True
+    except Exception as exc:
+        logger.warning(f"Failed to update session report_content in PostgreSQL: {exc}")
+    return updated
+
+
 # ── Projects Persistence ─────────────────────────────────────────────────────
 
 def persist_project(row: Dict[str, Any]) -> None:

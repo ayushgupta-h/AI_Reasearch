@@ -209,16 +209,59 @@ export function useReport(sessionId?: string, directReportPath?: string) {
     queryFn: async () => {
       if (!sessionId) return null;
 
-      // 0. Primary: check the session endpoint which directly provides report_content
+      let managedMeta: any = null;
+      // Check managed reports/versions first so saved edits & version numbers take priority
+      try {
+        const repRes = (await api.get(API.reports.bySession(sessionId))).data as any;
+        const item = Array.isArray(repRes?.reports) && repRes.reports.length > 0 ? repRes.reports[0] : repRes;
+        if (item?.report_id || item?.id) {
+          managedMeta = item;
+          const repId = String(item.report_id || item.id);
+          const directBody = item.content_markdown || item.content || item.markdown;
+          if (directBody && typeof directBody === 'string' && directBody.trim().length > 0) {
+            return {
+              id: repId,
+              title: item.title || 'Research Report',
+              version: item.version ?? 1,
+              verification_status: item.verification_status || item.status || 'verified',
+              content: directBody,
+            };
+          }
+          try {
+            const verListRes = (await api.get(API.reports.versions(repId))).data as any;
+            const versions = Array.isArray(verListRes?.versions) ? verListRes.versions : [];
+            if (versions.length > 0) {
+              const latest = versions.reduce(
+                (best: any, cur: any) => ((cur?.version ?? 0) >= (best?.version ?? 0) ? cur : best),
+                versions[versions.length - 1]
+              );
+              if (latest?.version_id) {
+                const detailRes = (await api.get(API.reports.version(repId, String(latest.version_id)))).data as any;
+                if (detailRes?.content_markdown && String(detailRes.content_markdown).trim().length > 0) {
+                  return {
+                    id: repId,
+                    title: item.title || 'Research Report',
+                    version: detailRes.version ?? item.version ?? 1,
+                    verification_status: detailRes.verification_status || item.verification_status || 'verified',
+                    content: String(detailRes.content_markdown),
+                  };
+                }
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+
+      // Primary session fallback: check the session endpoint which directly provides report_content
       try {
         const sessRes = (await api.get(API.research.session(sessionId))).data as any;
         const content = sessRes?.report_content || sessRes?.content || sessRes?.report || sessRes?.final_report;
         if (content && typeof content === 'string' && content.trim().length > 0) {
           return {
-            id: sessionId,
-            title: sessRes?.topic || sessRes?.title || 'Research Report',
-            version: 1,
-            verification_status: 'verified',
+            id: String(managedMeta?.report_id || managedMeta?.id || sessionId),
+            title: managedMeta?.title || sessRes?.topic || sessRes?.title || 'Research Report',
+            version: managedMeta?.version ?? 1,
+            verification_status: managedMeta?.verification_status || 'verified',
             content,
           };
         }
@@ -228,51 +271,34 @@ export function useReport(sessionId?: string, directReportPath?: string) {
           const fileRes = await api.get(API.reports.download(filename));
           if (fileRes.data && typeof fileRes.data === 'string' && fileRes.data.trim().length > 0) {
             return {
-              id: sessionId,
-              title: sessRes?.topic || sessRes?.title || 'Research Report',
-              version: 1,
-              verification_status: 'verified',
+              id: String(managedMeta?.report_id || managedMeta?.id || sessionId),
+              title: managedMeta?.title || sessRes?.topic || sessRes?.title || 'Research Report',
+              version: managedMeta?.version ?? 1,
+              verification_status: managedMeta?.verification_status || 'verified',
               content: fileRes.data,
             };
           }
         }
       } catch (_) {}
 
-      // 1. If directReportPath is provided, try downloading immediately
+      // If directReportPath is provided, try downloading immediately
       if (directReportPath) {
         try {
           const filename = String(directReportPath).replace(/^.*[\\\/]/, '');
           const fileRes = await api.get(API.reports.download(filename));
           if (fileRes.data && typeof fileRes.data === 'string' && fileRes.data.trim().length > 0) {
             return {
-              id: sessionId,
-              title: 'Research Report',
-              version: 1,
-              verification_status: 'verified',
+              id: String(managedMeta?.report_id || managedMeta?.id || sessionId),
+              title: managedMeta?.title || 'Research Report',
+              version: managedMeta?.version ?? 1,
+              verification_status: managedMeta?.verification_status || 'verified',
               content: fileRes.data,
             };
           }
         } catch (_) {}
       }
 
-      // 2. Try reports endpoint by session
-      try {
-        const res = (await api.get(API.reports.bySession(sessionId))).data as any;
-        if (res) {
-          const item = Array.isArray(res.reports) && res.reports.length > 0 ? res.reports[0] : res;
-          if (item?.content_markdown || item?.content || item?.markdown) {
-            return {
-              id: item.report_id || item.id || sessionId,
-              title: item.title || 'Research Report',
-              version: item.version ?? 1,
-              verification_status: item.status || 'verified',
-              content: item.content_markdown || item.content || item.markdown,
-            };
-          }
-        }
-      } catch (_) {}
-
-      // 3. Fallback: check sessions list
+      // Final fallback: check sessions list
       try {
         const listRes = (await api.get(API.research.sessions)).data as any;
         const list = Array.isArray(listRes) ? listRes : listRes?.sessions || [];
@@ -280,10 +306,10 @@ export function useReport(sessionId?: string, directReportPath?: string) {
         const content = match?.report_content || match?.content || match?.report || match?.final_report;
         if (content && typeof content === 'string' && content.trim().length > 0) {
           return {
-            id: sessionId,
-            title: match?.topic || match?.title || 'Research Report',
-            version: 1,
-            verification_status: 'verified',
+            id: String(managedMeta?.report_id || managedMeta?.id || sessionId),
+            title: managedMeta?.title || match?.topic || match?.title || 'Research Report',
+            version: managedMeta?.version ?? 1,
+            verification_status: managedMeta?.verification_status || 'verified',
             content,
           };
         }
@@ -293,10 +319,10 @@ export function useReport(sessionId?: string, directReportPath?: string) {
           const fileRes = await api.get(API.reports.download(filename));
           if (fileRes.data) {
             return {
-              id: sessionId,
-              title: match?.topic || match?.title || 'Research Report',
-              version: 1,
-              verification_status: 'verified',
+              id: String(managedMeta?.report_id || managedMeta?.id || sessionId),
+              title: managedMeta?.title || match?.topic || match?.title || 'Research Report',
+              version: managedMeta?.version ?? 1,
+              verification_status: managedMeta?.verification_status || 'verified',
               content: typeof fileRes.data === 'string' ? fileRes.data : JSON.stringify(fileRes.data, null, 2),
             };
           }

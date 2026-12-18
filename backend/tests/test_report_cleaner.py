@@ -72,3 +72,22 @@ def test_extract_frontmatter_dict():
     assert meta.get("title") == "AI In Medicine"
     assert meta.get("provider") == "groq"
     assert "# AI In Medicine" in body
+
+
+def test_clean_report_preserves_markdown_horizontal_rules():
+    raw = (
+        "# Report Title\n\n"
+        "Intro paragraph.\n\n"
+        "---\n\n"
+        "Section between horizontal rules that must survive.\n\n"
+        "---\n\n"
+        "---\n"
+        'title: "Duplicate Metadata"\n'
+        'provider: "gemini"\n'
+        "---\n\n"
+        "Closing paragraph."
+    )
+    cleaned = clean_report_markdown(raw)
+    assert "Section between horizontal rules that must survive." in cleaned
+    assert "Closing paragraph." in cleaned
+    assert "Duplicate Metadata" not in cleaned
