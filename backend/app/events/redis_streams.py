@@ -93,14 +93,15 @@ class RedisStreamPublisher:
         ttl_seconds: int = 86_400,
     ) -> "RedisStreamPublisher":
         import redis
+        from app.infrastructure.redis_cache import (
+            build_redis_client_kwargs,
+            normalize_redis_url,
+        )
 
+        norm_url = normalize_redis_url(url)
         client = redis.Redis.from_url(
-            url,
-            decode_responses=True,
-            socket_connect_timeout=2.5,
-            socket_timeout=5.0,
-            retry_on_timeout=True,
-            health_check_interval=30,
+            norm_url,
+            **build_redis_client_kwargs(norm_url, socket_timeout=5.0),
         )
         return cls(client, maxlen=maxlen, ttl_seconds=ttl_seconds)
 
@@ -195,14 +196,15 @@ class RedisStreamReader:
         block_ms: int = 1_000,
     ) -> "RedisStreamReader":
         import redis
+        from app.infrastructure.redis_cache import (
+            build_redis_client_kwargs,
+            normalize_redis_url,
+        )
 
+        norm_url = normalize_redis_url(url)
         client = redis.Redis.from_url(
-            url,
-            decode_responses=True,
-            socket_connect_timeout=2.5,
-            socket_timeout=5.0,
-            retry_on_timeout=True,
-            health_check_interval=30,
+            norm_url,
+            **build_redis_client_kwargs(norm_url, socket_timeout=5.0),
         )
         return cls(
             client,

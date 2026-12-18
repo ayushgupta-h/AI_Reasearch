@@ -246,19 +246,22 @@ class MonitoringService:
             r = None
             try:
                 import redis
+                from app.infrastructure.redis_cache import (
+                    build_redis_client_kwargs,
+                    normalize_redis_url,
+                )
 
+                norm_url = normalize_redis_url(self._settings.redis_url)
                 r = redis.from_url(
-                    self._settings.redis_url,
-                    socket_connect_timeout=2.0,
-                    socket_timeout=2.0,
-                    retry_on_timeout=True,
+                    norm_url,
+                    **build_redis_client_kwargs(norm_url, socket_timeout=2.5, decode_responses=False),
                 )
                 r.ping()
                 redis_lat = round((time.monotonic() - t0) * 1000, 2)
                 redis_status = "operational"
                 redis_details["connected"] = True
                 redis_details["backend"] = "redis"
-                redis_details["tls"] = self._settings.redis_url.strip().lower().startswith("rediss://")
+                redis_details["tls"] = norm_url.lower().startswith("rediss://")
             except Exception as exc:
                 redis_lat = round((time.monotonic() - t0) * 1000, 2)
                 redis_status = "unavailable"

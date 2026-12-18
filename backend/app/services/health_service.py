@@ -233,11 +233,11 @@ class HealthService:
                 return (HealthState.ERROR, "redis cache not connected")
             if hasattr(self._cache, "ping"):
                 live = bool(self._cache.ping())  # type: ignore[attr-defined]
-                return (
-                    (HealthState.OK, "redis reachable")
-                    if live
-                    else (HealthState.ERROR, "redis unreachable")
-                )
+                if live:
+                    return (HealthState.OK, "redis reachable")
+                err = getattr(self._cache, "last_error", None)
+                detail = f"redis unreachable ({err})" if err else "redis unreachable"
+                return (HealthState.ERROR, detail)
             self._cache.set("__health__", "1", ttl_seconds=1)
             live = self._cache.get("__health__") == "1"
             return (

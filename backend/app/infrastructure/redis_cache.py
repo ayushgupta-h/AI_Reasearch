@@ -13,7 +13,8 @@ from __future__ import annotations
 import json
 import threading
 import time
-from typing import Any, Optional
+from typing import Any, Dict, Optional
+from urllib.parse import urlparse
 
 from app.config import Settings, get_settings
 from app.infrastructure.local_cache import LocalCacheService
@@ -21,6 +22,51 @@ from app.infrastructure.ports import CacheService
 from app.observability import get_logger, redact
 
 logger = get_logger("app.infrastructure.redis_cache")
+
+
+def normalize_redis_url(url: str) -> str:
+    """Clean accidental quotes/whitespace/parens and ensure rediss:// TLS for Upstash hosts."""
+    cleaned = (url or "").strip()
+    while len(cleaned) >= 2 and (
+        (cleaned[0] == '"' and cleaned[-1] == '"')
+        or (cleaned[0] == "'" and cleaned[-1] == "'")
+        or (cleaned[0] == "(" and cleaned[-1] == ")")
+    ):
+        cleaned = cleaned[1:-1].strip()
+    if not cleaned:
+        return ""
+    try:
+        parsed = urlparse(cleaned)
+        host = (parsed.hostname or "").lower()
+        if parsed.scheme.lower() == "redis" and host.endswith(".upstash.io"):
+            cleaned = "rediss://" + cleaned[len("redis://"):]
+    except Exception:
+        pass
+    return cleaned
+
+
+def build_redis_client_kwargs(
+    url: str,
+    *,
+    socket_timeout: float = 2.5,
+    decode_responses: bool = True,
+) -> Dict[str, Any]:
+    """Return hardened redis-py keyword arguments including certifi CA bundle for rediss://."""
+    kwargs: Dict[str, Any] = {
+        "decode_responses": decode_responses,
+        "socket_connect_timeout": socket_timeout,
+        "socket_timeout": socket_timeout,
+        "retry_on_timeout": True,
+        "health_check_interval": 30,
+    }
+    if normalize_redis_url(url).lower().startswith("rediss://"):
+        try:
+            import certifi
+
+            kwargs["ssl_ca_certs"] = certifi.where()
+        except ImportError:
+            pass
+    return kwargs
 
 
 class RedisCacheService:
@@ -41,6 +87,7 @@ class RedisCacheService:
         self._lock = threading.Lock()
         self._cooldown_until: float = 0.0
         self._last_warn_at: float = 0.0
+        self._last_error: Optional[str] = None
 
     @classmethod
     def from_url(
@@ -54,13 +101,10 @@ class RedisCacheService:
     ) -> "RedisCacheService":
         import redis
 
+        norm_url = normalize_redis_url(url)
         client = redis.Redis.from_url(
-            url,
-            decode_responses=True,
-            socket_connect_timeout=socket_timeout,
-            socket_timeout=socket_timeout,
-            retry_on_timeout=True,
-            health_check_interval=30,
+            norm_url,
+            **build_redis_client_kwargs(norm_url, socket_timeout=socket_timeout),
         )
         return cls(
             client,
@@ -77,6 +121,10 @@ class RedisCacheService:
             return "redis_fallback_local"
         return "redis"
 
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._last_error
+
     def ping(self) -> bool:
         """Probe Redis connectivity directly without falling back."""
         try:
@@ -84,6 +132,7 @@ class RedisCacheService:
             if ok:
                 with self._lock:
                     self._cooldown_until = 0.0
+                    self._last_error = None
             return ok
         except Exception as exc:
             self._trip_cooldown(exc, op="ping")
@@ -191,22 +240,24 @@ class RedisCacheService:
     def _trip_cooldown(self, exc: Exception, *, op: str) -> None:
         now = time.monotonic()
         should_log = False
+        summary = f"{type(exc).__name__}: {redact(str(exc))}"[:160]
         with self._lock:
             self._cooldown_until = now + self._cooldown_seconds
+            self._last_error = summary
             if now - self._last_warn_at >= self._cooldown_seconds:
                 self._last_warn_at = now
                 should_log = True
         if should_log:
             logger.warning(
                 "redis.cache_fallback_local",
-                extra={"operation": op, "error": redact(str(exc))},
+                extra={"operation": op, "error": summary},
             )
 
 
 def build_cache_service(settings: Optional[Settings] = None) -> CacheService:
     """Return :class:`RedisCacheService` when ``REDIS_URL`` is set, else :class:`LocalCacheService`."""
     cfg = settings or get_settings()
-    url = (cfg.redis_url or "").strip()
+    url = normalize_redis_url(cfg.redis_url or "")
     env = (cfg.app_env or "").strip().lower()
     if url and env != "test":
         try:
@@ -247,6 +298,8 @@ def reset_shared_cache() -> None:
 __all__ = [
     "RedisCacheService",
     "build_cache_service",
+    "build_redis_client_kwargs",
     "get_shared_cache",
+    "normalize_redis_url",
     "reset_shared_cache",
 ]

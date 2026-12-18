@@ -13,6 +13,8 @@ from app.infrastructure.local_cache import LocalCacheService
 from app.infrastructure.redis_cache import (
     RedisCacheService,
     build_cache_service,
+    build_redis_client_kwargs,
+    normalize_redis_url,
     reset_shared_cache,
 )
 from app.schemas.enums import HealthState
@@ -154,11 +156,21 @@ class TestRedisWiringAndHealth:
         redis_check_ok = next(c for c in dep_ok.checks if c.name == "redis")
         assert redis_check_ok.state == HealthState.OK
 
-        # Simulate Redis disconnect -> must report ERROR, not false positive from local fallback
+        # Simulate Redis disconnect -> must report ERROR with redacted cause
         client.fail = True
         dep_err = hs.dependencies()
         redis_check_err = next(c for c in dep_err.checks if c.name == "redis")
         assert redis_check_err.state == HealthState.ERROR
+        assert "ConnectionError" in redis_check_err.detail
+
+    def test_normalize_redis_url_and_tls_kwargs(self) -> None:
+        assert normalize_redis_url('  "(rediss://default:pw@my-db.upstash.io:6379)"  ') == "rediss://default:pw@my-db.upstash.io:6379"
+        assert normalize_redis_url('"redis://default:pw@my-db.upstash.io:6379"') == "rediss://default:pw@my-db.upstash.io:6379"
+        assert normalize_redis_url("(rediss://default:pw@my-db.upstash.io:6379)") == "rediss://default:pw@my-db.upstash.io:6379"
+        kw = build_redis_client_kwargs("rediss://default:pw@my-db.upstash.io:6379")
+        assert kw["retry_on_timeout"] is True
+        assert kw["health_check_interval"] == 30
+        assert "ssl_ca_certs" in kw
 
     def test_service_container_closes_cache_on_shutdown(self, tmp_path: Path) -> None:
         settings = dataclasses.replace(
