@@ -21,8 +21,16 @@ function copyRecursive(src, dest) {
   }
 }
 
-// 1. Copy assets to frontend/assets
-copyRecursive(path.join(distDir, 'assets'), path.join(targetDir, 'assets'));
+// 1. Prune stale JS bundles/maps in frontend/assets before copying current build
+const targetAssetsDir = path.join(targetDir, 'assets');
+if (fs.existsSync(targetAssetsDir)) {
+  for (const entry of fs.readdirSync(targetAssetsDir)) {
+    if (entry.endsWith('.js') || entry.endsWith('.js.map')) {
+      fs.unlinkSync(path.join(targetAssetsDir, entry));
+    }
+  }
+}
+copyRecursive(path.join(distDir, 'assets'), targetAssetsDir);
 
 // 2. Copy static runtime helpers (dashboard.html, env.js) to frontend/ root for Vercel static serving
 for (const staticFile of ['dashboard.html', 'env.js']) {

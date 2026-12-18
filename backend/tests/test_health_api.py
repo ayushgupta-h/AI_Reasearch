@@ -82,6 +82,7 @@ def _settings(**replace):
         "log_file": None,
         "groq_api_key": "",
         "gemini_api_key": "",
+        "openrouter_api_key": "",
         "mistral_api_key": "",
         "hf_token": "",
     }
