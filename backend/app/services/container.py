@@ -32,6 +32,7 @@ from app.infrastructure.local_cache import LocalCacheService
 from app.infrastructure.local_events import InProcessEventBus
 from app.infrastructure.local_queue import LocalJobQueue
 from app.infrastructure.local_storage import LocalObjectStorage
+from app.infrastructure.redis_cache import build_cache_service
 from app.infrastructure.ports import (
     CacheService,
     Database,
@@ -315,7 +316,7 @@ class ServiceContainer:
     @property
     def cache(self) -> CacheService:
         if self._cache is None:
-            self._cache = LocalCacheService()
+            self._cache = build_cache_service(self.settings)
         return self._cache
 
     @property
@@ -509,6 +510,11 @@ class ServiceContainer:
         """
         if isinstance(self._jobs, LocalJobQueue):
             self._jobs.close()
+        if self._cache is not None and hasattr(self._cache, "close"):
+            try:
+                self._cache.close()  # type: ignore[attr-defined]
+            except Exception:
+                pass
 
 
 def get_container(request: Request) -> ServiceContainer:

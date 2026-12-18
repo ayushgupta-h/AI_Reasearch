@@ -243,20 +243,36 @@ class MonitoringService:
 
         if self._settings.redis_url:
             t0 = time.monotonic()
+            r = None
             try:
                 import redis
 
-                r = redis.from_url(self._settings.redis_url, socket_timeout=1.5)
+                r = redis.from_url(
+                    self._settings.redis_url,
+                    socket_connect_timeout=2.0,
+                    socket_timeout=2.0,
+                    retry_on_timeout=True,
+                )
                 r.ping()
                 redis_lat = round((time.monotonic() - t0) * 1000, 2)
                 redis_status = "operational"
                 redis_details["connected"] = True
+                redis_details["backend"] = "redis"
+                redis_details["tls"] = self._settings.redis_url.strip().lower().startswith("rediss://")
             except Exception as exc:
                 redis_lat = round((time.monotonic() - t0) * 1000, 2)
                 redis_status = "unavailable"
                 redis_err = redact(str(exc))
                 redis_details["connected"] = False
+                redis_details["backend"] = "redis_fallback_local"
+            finally:
+                if r is not None:
+                    try:
+                        r.close()
+                    except Exception:
+                        pass
         else:
+            redis_details["backend"] = "local_cache"
             redis_details["note"] = "In-memory LocalCacheService active (No REDIS_URL)"
 
         cards.append(

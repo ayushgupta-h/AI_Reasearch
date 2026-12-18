@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from typing import Any, Optional
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import re
 import os
 from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
@@ -1093,13 +1094,40 @@ class SearchOrchestrator:
         query: str,
         max_results_per_source: int,
     ) -> list[SearchResult]:
-        """Run one blocking source.search() call inside a thread-pool executor."""
+        """Run one blocking source.search() call inside a thread-pool executor (with Redis cache)."""
+        cache = None
+        cache_key = ""
+        if not os.getenv("PYTEST_CURRENT_TEST"):
+            try:
+                from app.infrastructure.redis_cache import RedisCacheService, get_shared_cache
+
+                shared = get_shared_cache()
+                if isinstance(shared, RedisCacheService):
+                    cache = shared
+                    q_sig = hashlib.sha256(query.strip().lower().encode("utf-8")).hexdigest()[:24]
+                    cache_key = f"search:v1:{src_name}:{int(max_results_per_source)}:{q_sig}"
+                    cached_items = cache.get_json(cache_key)
+                    if isinstance(cached_items, list) and cached_items:
+                        console.print(f"    [dim]⚡ [{src_name}] Cache hit: {query[:60]}...[/dim]")
+                        return [SearchResult(**item) for item in cached_items if isinstance(item, dict)]
+            except Exception:
+                cache = None
+
         console.print(f"    [dim]🔎 [{src_name}] Searching: {query[:60]}...[/dim]")
         try:
             hits = await loop.run_in_executor(
                 executor,
                 lambda: src.search(query, max_results=max_results_per_source),
             )
+            if cache is not None and cache_key and hits:
+                try:
+                    cache.set_json(
+                        cache_key,
+                        [r.model_dump(mode="json") for r in hits],
+                        ttl_seconds=900,
+                    )
+                except Exception:
+                    pass
             return hits
         except Exception as exc:
             console.print(f"    [dim red]⚠ {src.name} async error for '{query[:40]}': {exc}[/dim red]")

@@ -16,6 +16,12 @@ from app.infrastructure.local_cache import LocalCacheService
 from app.infrastructure.local_events import InProcessEventBus
 from app.infrastructure.local_queue import LocalJobQueue
 from app.infrastructure.local_storage import InvalidSignedUrl, LocalObjectStorage
+from app.infrastructure.redis_cache import (
+    RedisCacheService,
+    build_cache_service,
+    get_shared_cache,
+    reset_shared_cache,
+)
 from app.infrastructure.ports import (
     CacheService,
     Database,
@@ -62,6 +68,7 @@ __all__ = [
     "LocalObjectStorage",
     "LocalResearchExecutor",
     "ObjectStorage",
+    "RedisCacheService",
     "ResearchExecutionRequest",
     "ResearchExecutor",
     "SQLiteDatabase",
@@ -69,4 +76,7 @@ __all__ = [
     "StoredObject",
     "TERMINAL_JOB_STATUSES",
     "Unsubscribe",
+    "build_cache_service",
+    "get_shared_cache",
+    "reset_shared_cache",
 ]

@@ -18,7 +18,9 @@ from __future__ import annotations
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+import hashlib
 import io
+import os
 import time
 from typing import Any, Dict, List, Optional, Sequence
 from urllib.parse import urlparse
@@ -758,21 +760,88 @@ class Crawl4AIScraperService:
             )
 
         t0 = time.monotonic()
-        engine = "firecrawl"
-        pages = await self._scrape_via_firecrawl(target_urls)
 
-        if pages is None:
-            engine = "crawl4ai_remote"
-            pages = await self._scrape_via_remote_crawl4ai(target_urls)
+        # Check Redis cache first for recently scraped URLs (skipped in unit tests)
+        cache = None
+        cached_pages_by_url: Dict[str, ScrapedPage] = {}
+        urls_to_fetch = list(target_urls)
+        if not os.getenv("PYTEST_CURRENT_TEST") and str(self._settings.app_env).lower() != "test":
+            try:
+                from app.infrastructure.redis_cache import RedisCacheService, get_shared_cache
 
-        if pages is None:
-            pages = await self._scrape_via_local_sdk(target_urls)
-            if pages is not None:
-                engine = "crawl4ai_local_sdk"
+                shared = get_shared_cache(self._settings)
+                if isinstance(shared, RedisCacheService):
+                    cache = shared
+                    remaining: List[str] = []
+                    for u in target_urls:
+                        ukey = f"scrape:v1:{hashlib.sha256(u.encode('utf-8')).hexdigest()[:24]}"
+                        hit = cache.get_json(ukey)
+                        if isinstance(hit, dict) and hit.get("content"):
+                            cached_pages_by_url[u] = ScrapedPage(
+                                url=str(hit.get("url") or u),
+                                title=str(hit.get("title") or u),
+                                content=str(hit.get("content") or ""),
+                                word_count=int(hit.get("word_count") or len(str(hit.get("content") or "").split())),
+                                status_code=int(hit.get("status_code") or 200),
+                                success=True,
+                                engine="redis_cache",
+                                elapsed_ms=0.0,
+                            )
+                        else:
+                            remaining.append(u)
+                    urls_to_fetch = remaining
+            except Exception:
+                cache = None
 
-        if pages is None:
-            engine = "httpx_lxml_fallback"
-            pages = await self._scrape_via_httpx(target_urls)
+        engine = "redis_cache"
+        fresh_pages: List[ScrapedPage] = []
+        if urls_to_fetch:
+            engine = "firecrawl"
+            fetched = await self._scrape_via_firecrawl(urls_to_fetch)
+
+            if fetched is None:
+                engine = "crawl4ai_remote"
+                fetched = await self._scrape_via_remote_crawl4ai(urls_to_fetch)
+
+            if fetched is None:
+                fetched = await self._scrape_via_local_sdk(urls_to_fetch)
+                if fetched is not None:
+                    engine = "crawl4ai_local_sdk"
+
+            if fetched is None:
+                engine = "httpx_lxml_fallback"
+                fetched = await self._scrape_via_httpx(urls_to_fetch)
+
+            fresh_pages = fetched or []
+
+            if cache is not None and fresh_pages:
+                for p in fresh_pages:
+                    if p.success and p.content:
+                        try:
+                            ukey = f"scrape:v1:{hashlib.sha256(p.url.encode('utf-8')).hexdigest()[:24]}"
+                            cache.set_json(
+                                ukey,
+                                {
+                                    "url": p.url,
+                                    "title": p.title,
+                                    "content": p.content[:4000],
+                                    "word_count": p.word_count,
+                                    "status_code": p.status_code,
+                                },
+                                ttl_seconds=1800,
+                            )
+                        except Exception:
+                            pass
+
+        fresh_by_url = {p.url: p for p in fresh_pages}
+        pages: List[ScrapedPage] = []
+        for u in target_urls:
+            if u in cached_pages_by_url:
+                pages.append(cached_pages_by_url[u])
+            elif u in fresh_by_url:
+                pages.append(fresh_by_url[u])
+        if cached_pages_by_url and fresh_pages:
+            engine = f"redis_cache+{engine}"
 
         succeeded = sum(1 for p in pages if p.success)
         failed = len(pages) - succeeded

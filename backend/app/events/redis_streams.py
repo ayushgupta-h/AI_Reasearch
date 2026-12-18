@@ -94,7 +94,14 @@ class RedisStreamPublisher:
     ) -> "RedisStreamPublisher":
         import redis
 
-        client = redis.Redis.from_url(url, decode_responses=True)
+        client = redis.Redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=2.5,
+            socket_timeout=5.0,
+            retry_on_timeout=True,
+            health_check_interval=30,
+        )
         return cls(client, maxlen=maxlen, ttl_seconds=ttl_seconds)
 
     def stream_key(self, research_id: str) -> str:
@@ -189,7 +196,14 @@ class RedisStreamReader:
     ) -> "RedisStreamReader":
         import redis
 
-        client = redis.Redis.from_url(url, decode_responses=True)
+        client = redis.Redis.from_url(
+            url,
+            decode_responses=True,
+            socket_connect_timeout=2.5,
+            socket_timeout=5.0,
+            retry_on_timeout=True,
+            health_check_interval=30,
+        )
         return cls(
             client,
             replay_limit=replay_limit,
