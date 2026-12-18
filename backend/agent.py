@@ -119,6 +119,8 @@ def get_llm(provider: Optional[str] = None, temperature: float = 0):
     failures), then falls through other configured providers.
     """
     requested = (provider or os.getenv("LLM_PROVIDER", "gemini")).lower().strip()
+    if requested == "hf":
+        requested = "huggingface"
 
     chain = [requested] + [p for p in PROVIDER_ORDER if p != requested]
     chain = [p for p in chain if _provider_has_key(p)]

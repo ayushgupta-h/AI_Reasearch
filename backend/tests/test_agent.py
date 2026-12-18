@@ -7,6 +7,7 @@ initialise correctly without making any real API calls.
 All LLM calls are patched via unittest.mock so no API keys are required.
 """
 
+import os
 import sys
 import types
 import unittest
@@ -35,7 +36,9 @@ class TestGetLlm(unittest.TestCase):
 
     def test_returns_gemini_by_default(self):
         """get_llm() with provider='gemini' should return a ChatGoogleGenerativeAI instance."""
-        with patch("agent.ChatGoogleGenerativeAI", return_value=MagicMock()) as mock_cls:
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "ci-test-gemini-key"}), patch(
+            "agent.ChatGoogleGenerativeAI", return_value=MagicMock()
+        ) as mock_cls:
             result = agent.get_llm(provider="gemini")
             mock_cls.assert_called_once()
             self.assertIsNotNone(result)
@@ -43,7 +46,9 @@ class TestGetLlm(unittest.TestCase):
     def test_returns_hf_for_huggingface(self):
         """get_llm() with provider='huggingface' should delegate to get_hf_llm()."""
         mock_hf = MagicMock()
-        with patch("agent.get_hf_llm", return_value=mock_hf) as mock_fn:
+        with patch.dict(os.environ, {"HF_TOKEN": "ci-test-hf-token"}), patch(
+            "agent.get_hf_llm", return_value=mock_hf
+        ) as mock_fn:
             result = agent.get_llm(provider="huggingface")
             mock_fn.assert_called_once()
             self.assertEqual(result, mock_hf)
@@ -51,7 +56,9 @@ class TestGetLlm(unittest.TestCase):
     def test_returns_hf_for_hf_alias(self):
         """get_llm() with provider='hf' should also delegate to get_hf_llm()."""
         mock_hf = MagicMock()
-        with patch("agent.get_hf_llm", return_value=mock_hf):
+        with patch.dict(os.environ, {"HF_TOKEN": "ci-test-hf-token"}), patch(
+            "agent.get_hf_llm", return_value=mock_hf
+        ):
             result = agent.get_llm(provider="hf")
             self.assertEqual(result, mock_hf)
 

@@ -387,6 +387,8 @@ def test_metrics_requires_auth_or_token_outside_test_env(tmp_path: Path) -> None
         get_settings(),
         app_env="production",
         metrics_token="scrape-secret-123",
+        groq_api_key="ci-test-groq-key",
+        share_secret="ci-test-share-secret-0123456789abcdef",
         rate_limit_enabled=False,
         reports_dir=tmp_path / "reports",
         exports_dir=tmp_path / "reports" / "exports",
@@ -403,6 +405,8 @@ def test_cors_allows_production_vercel_deployment_and_blocks_foreign_origins(tmp
     settings = dataclasses.replace(
         get_settings(),
         app_env="production",
+        groq_api_key="ci-test-groq-key",
+        share_secret="ci-test-share-secret-0123456789abcdef",
         rate_limit_enabled=False,
         reports_dir=tmp_path / "reports",
         exports_dir=tmp_path / "reports" / "exports",
